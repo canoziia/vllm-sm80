@@ -81,6 +81,11 @@ def init_column_gathers(row_bytes: list[int]) -> None:
     topo = ampere_peer_topology() or "pcie"
     for size in row_bytes:
         if size % FRAGMENT_BYTES == 0 and size not in _gathers:
+            # On cross-RC PCIe topologies (e.g., AMD EPYC Rome NODE), All-to-All
+            # AmpereAllGather for large lm_head rows (>64B) triggers NBIO
+            # posted-write credit starvation (10-14x slower than NCCL Ring).
+            if topo == "pcie_node" and size > 64:
+                continue
             cap = default_ampere_ag_capacity(topo, size, MAX_ROWS)
             _gathers[size] = AmpereAllGather(
                 group.device_group, size, cap, group.device, side_by_side=True

@@ -442,6 +442,7 @@ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
         top_k=top_k,
         oneshot_capacity=oneshot_capacity,
         ring_min_rows=ring_min_rows,
+        use_recdouble_oneshot=(topo == "pcie_node"),
     )
     logger.info_once(
         "DSV4.1 mHC: CuTe DSL Lamport all-reduce (%s) for up to %d tokens "
