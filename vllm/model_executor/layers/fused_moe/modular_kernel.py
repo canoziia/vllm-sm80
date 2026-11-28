@@ -1567,14 +1567,53 @@ class FusedMoEKernelModularImpl:
                 or self.prepare_finalize.supports_dbo()
             )
 
-            self.prepare_finalize.finalize(
-                output,
-                fused_out,
-                topk_weights,
-                topk_ids,
-                apply_router_weight_on_input,
-                self.fused_experts.finalize_weight_and_reduce_impl(),
-            )
+            import os
+
+            se_add = None
+            if (
+                shared_experts is not None
+                and getattr(self.prepare_finalize, "is_sequence_parallel", False) is True
+                and os.environ.get("VLLM_DSV41_FUSED_SHARED_ADD", "0") == "1"
+            ):
+                cand = shared_experts._output[shared_experts._output_idx]
+                if (
+                    cand is not None
+                    and cand.is_cuda
+                    and cand.dtype == output.dtype
+                    and cand.shape == output.shape
+                ):
+                    if shared_experts._stream is not None and not getattr(
+                        shared_experts, "_ran_sync", False
+                    ):
+                        shared_experts.wait()
+                    se_add = cand
+            if se_add is not None:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    clear_pending_ep_combine_add,
+                    set_pending_ep_combine_add,
+                )
+
+                set_pending_ep_combine_add(se_add)
+                try:
+                    self.prepare_finalize.finalize(
+                        output,
+                        fused_out,
+                        topk_weights,
+                        topk_ids,
+                        apply_router_weight_on_input,
+                        self.fused_experts.finalize_weight_and_reduce_impl(),
+                    )
+                finally:
+                    clear_pending_ep_combine_add(se_add.device)
+            else:
+                self.prepare_finalize.finalize(
+                    output,
+                    fused_out,
+                    topk_weights,
+                    topk_ids,
+                    apply_router_weight_on_input,
+                    self.fused_experts.finalize_weight_and_reduce_impl(),
+                )
         else:
             finalize_ret = self.prepare_finalize.finalize_async(
                 output,
@@ -1665,6 +1704,24 @@ class FusedMoEKernelModularImpl:
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
+        overlap_out = self._maybe_apply_ep_2mb_overlap(
+            hidden_states=hidden_states,
+            output=output,
+            w1=w1,
+            w2=w2,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            activation=activation,
+            global_num_experts=global_num_experts,
+            local_num_experts=local_num_experts,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
+        if overlap_out is not None:
+            return overlap_out
+
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,
@@ -1722,6 +1779,273 @@ class FusedMoEKernelModularImpl:
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
         )
+
+    def _maybe_apply_ep_2mb_overlap(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """N-microbatch EP Copy-Engine DMA + MoE GEMM overlap for eager prefill.
+
+        Splits the local SP shard `[S, H]` into `num_mbs` sub-shards (default 4,
+        `sub >= 512`), overlapping `shared_experts` behind `DMA_AG(MB0)`,
+        `DMA_AG(MB1..)` behind `MoE(MB0..)`, and `DMA_RS_INT8(MB0..)` behind
+        `MoE(MB1..)` on a high-priority comm stream while the hardware Copy
+        Engine uses zero SMs.
+        """
+        import os
+
+        if (
+            os.environ.get("VLLM_DSV41_EP_2MB_OVERLAP", "0") != "1"
+            or not getattr(current_workspace_manager(), "_locked", False)
+            or torch.cuda.is_current_stream_capturing()
+            or apply_router_weight_on_input
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.dim() != 2
+            or hidden_states.shape[1] % 32 != 0
+            or output.shape != hidden_states.shape
+            or getattr(self.prepare_finalize, "is_sequence_parallel", False) is not True
+            or getattr(self.fused_experts, "_lora_context", None) is not None
+            or self.fused_experts.quant_config.quant_dtype is not None
+        ):
+            return None
+
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+        )
+        from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+            TopKWeightAndReduceNoOP,
+        )
+
+        if not isinstance(self.prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular):
+            return None
+        if not isinstance(
+            self.fused_experts.finalize_weight_and_reduce_impl(),
+            TopKWeightAndReduceNoOP,
+        ):
+            return None
+
+        from vllm.forward_context import get_forward_context
+
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is None:
+            return None
+        sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
+        if sizes is None or len(sizes) < 2:
+            return None
+        world = len(sizes)
+        max_s = max(sizes)
+        min_rows = int(os.environ.get("VLLM_DSV41_EP_2MB_OVERLAP_MIN_ROWS", "1024"))
+        if max_s < min_rows:
+            return None
+        use_asym3 = (
+            os.environ.get("VLLM_DSV41_EP_PREFILL_ASYM3", "1") == "1"
+            and max_s >= 2048
+            and max_s % 4 == 0
+        )
+        if use_asym3:
+            q = max_s // 4
+            mb_sizes = (q, 2 * q, q)
+            max_s_pad = max_s
+        else:
+            num_mbs = int(os.environ.get("VLLM_DSV41_EP_PREFILL_NUM_MBS", "2"))
+            if num_mbs < 2:
+                num_mbs = 2
+            while num_mbs > 2 and (max_s // num_mbs) < 512:
+                num_mbs //= 2
+            max_s_pad = ((max_s + num_mbs - 1) // num_mbs) * num_mbs
+            sub_eq = max_s_pad // num_mbs
+            mb_sizes = tuple(sub_eq for _ in range(num_mbs))
+        num_mbs = len(mb_sizes)
+        is_uniform = all(s == max_s_pad for s in sizes)
+        pad_uniform = (
+            not is_uniform
+            and sum(sizes) >= (world * max_s_pad) // 2
+            and os.environ.get("VLLM_DSV41_EP_PAD_UNIFORM", "1") == "1"
+        )
+        if not (is_uniform or pad_uniform):
+            return None
+
+        from vllm.distributed.device_communicators.all2all import (
+            _HAS_TRITON_EP_INT8,
+            _ep_dequant_int8_blk32_with_meta,
+            _ep_quant_bf16_to_int8_blk32_with_meta,
+        )
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            ep_2mb_collectives_ready,
+            get_ep_comm_stream,
+            try_ep_all_gather_int8_meta,
+            try_ep_reduce_scatter_into,
+        )
+
+        if not (_HAS_TRITON_EP_INT8 and ep_2mb_collectives_ready()):
+            return None
+
+        logger.info_once(
+            "DSV4.1 Modular EP %d-MB Copy-Engine DMA overlap active (sizes=%s, max_s=%d, mbs=%s).",
+            num_mbs,
+            tuple(sizes),
+            max_s_pad,
+            mb_sizes,
+        )
+
+        orig_h = hidden_states.shape[1]
+        orig_id_dtype = topk_ids.dtype
+        topk = topk_weights.shape[1]
+        local_s = hidden_states.shape[0]
+        hs_in = hidden_states
+        tw_in = topk_weights
+        tid_in = topk_ids
+        if local_s < max_s_pad:
+            pad_n = max_s_pad - local_s
+            hs_in = torch.nn.functional.pad(hs_in, (0, 0, 0, pad_n), value=0)
+            tw_in = torch.nn.functional.pad(tw_in, (0, 0, 0, pad_n), value=0)
+            tid_in = torch.nn.functional.pad(tid_in, (0, 0, 0, pad_n), value=-1)
+
+        offs = [0]
+        for sz in mb_sizes:
+            offs.append(offs[-1] + sz)
+
+        cur = torch.cuda.current_stream(hidden_states.device)
+        comm_s = get_ep_comm_stream(hidden_states.device)
+        ev_q0 = torch.cuda.Event()
+        ev_q_rest = torch.cuda.Event()
+        ev_ags = [torch.cuda.Event() for _ in range(num_mbs)]
+        ev_moes = [torch.cuda.Event() for _ in range(num_mbs)]
+        ev_rss = [torch.cuda.Event() for _ in range(num_mbs)]
+
+        out_all = (
+            hidden_states.new_empty((max_s_pad, orig_h))
+            if local_s < max_s_pad
+            else output
+        )
+        # Dedicated output buffers per microbatch so MoE(i>=2) never stalls on
+        # RS(i-2) finishing across all EP ranks (eliminates cross-MB wait bubbles).
+        out_bufs = [
+            hidden_states.new_empty((world * sz, orig_h)) for sz in mb_sizes
+        ]
+        out_all.record_stream(comm_s)
+
+        # Quantize MB0 first and kick off DMA_AG(MB0) immediately on comm_s!
+        s0 = mb_sizes[0]
+        p0 = _ep_quant_bf16_to_int8_blk32_with_meta(
+            hs_in[:s0].contiguous(), tw_in[:s0].contiguous(), tid_in[:s0].contiguous()
+        )
+        p0.record_stream(comm_s)
+        ev_q0.record(cur)
+
+        gathered_mbs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [
+            None
+        ] * num_mbs
+        with torch.cuda.stream(comm_s):
+            comm_s.wait_event(ev_q0)
+            g0 = try_ep_all_gather_int8_meta(p0)
+            assert g0 is not None
+            hs_g0, tw_g0, tid_g0 = _ep_dequant_int8_blk32_with_meta(
+                g0, orig_h, topk, orig_id_dtype
+            )
+            ev_ags[0].record(comm_s)
+            gathered_mbs[0] = (hs_g0, tw_g0, tid_g0)
+
+        # While DMA_AG(MB0) is in flight on Copy Engine (0 SMs), quantize
+        # MB1..MB(N-1) and run deferred shared_experts on cur (126 SMs)!
+        p_rest = _ep_quant_bf16_to_int8_blk32_with_meta(
+            hs_in[s0:].contiguous(), tw_in[s0:].contiguous(), tid_in[s0:].contiguous()
+        )
+        p_rest.record_stream(comm_s)
+        ev_q_rest.record(cur)
+
+        # Launch AG(1) upfront so it overlaps MoE(0); defer AG(2..) until after
+        # RS(0..) so RS(0) starts immediately when MoE(0) completes instead of
+        # waiting behind AG(2) on comm_s.
+        def _launch_ag(idx: int) -> None:
+            pi = p_rest[offs[idx] - s0 : offs[idx + 1] - s0]
+            gi = try_ep_all_gather_int8_meta(pi)
+            assert gi is not None
+            hs_gi, tw_gi, tid_gi = _ep_dequant_int8_blk32_with_meta(
+                gi, orig_h, topk, orig_id_dtype
+            )
+            ev_ags[idx].record(comm_s)
+            hs_gi.record_stream(cur)
+            tw_gi.record_stream(cur)
+            tid_gi.record_stream(cur)
+            gathered_mbs[idx] = (hs_gi, tw_gi, tid_gi)
+
+        hs_g0.record_stream(cur)
+        tw_g0.record_stream(cur)
+        tid_g0.record_stream(cur)
+        if num_mbs > 1:
+            with torch.cuda.stream(comm_s):
+                comm_s.wait_event(ev_q_rest)
+                _launch_ag(1)
+
+        # Hide deferred shared_experts inside DMA_AG(MB0) with zero SM contention!
+        if (
+            shared_experts is not None
+            and shared_experts_input is not None
+            and shared_experts._output[shared_experts._output_idx] is None
+        ):
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                SharedExpertsOrder,
+            )
+
+            shared_experts(shared_experts_input, SharedExpertsOrder.NO_OVERLAP)
+
+        # Pipeline MoE(i) on cur overlapped with RS(i-1) + AG(i+1) on comm_s.
+        for i in range(num_mbs):
+            mb = gathered_mbs[i]
+            assert mb is not None
+            hs_gi, tw_gi, tid_gi = mb
+            cur.wait_event(ev_ags[i])
+            buf = out_bufs[i]
+            out_gi = self._fused_experts(
+                in_dtype=hidden_states.dtype,
+                a1q=hs_gi,
+                a1q_scale=None,
+                w1=w1,
+                w2=w2,
+                topk_weights=tw_gi,
+                topk_ids=tid_gi,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=False,
+                expert_tokens_meta=None,
+                output_alias=buf,
+            )
+            assert isinstance(out_gi, torch.Tensor)
+            if out_gi.data_ptr() != buf.data_ptr():
+                out_gi = out_gi.clone()
+            out_gi.record_stream(comm_s)
+            ev_moes[i].record(cur)
+
+            with torch.cuda.stream(comm_s):
+                comm_s.wait_event(ev_moes[i])
+                ok_i = try_ep_reduce_scatter_into(
+                    out_gi, out_all[offs[i] : offs[i + 1]]
+                )
+                assert ok_i
+                ev_rss[i].record(comm_s)
+                if i + 2 < num_mbs:
+                    _launch_ag(i + 2)
+
+        cur.wait_event(ev_rss[-1])
+        if local_s < max_s_pad:
+            output.copy_(out_all[:local_s])
+        return output
 
 
 @final

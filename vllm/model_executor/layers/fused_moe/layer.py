@@ -53,13 +53,18 @@ def make_parallel_config(
     pcp_size: int | None,
     is_sequence_parallel: bool,
     parallel_config: ParallelConfig,
+    disable_ep: bool = False,
 ) -> FusedMoEParallelConfig:
     tp_size_ = (
         tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
     )
-    dp_size_ = dp_size if dp_size is not None else get_dp_group().world_size
+    dp_size_ = (
+        1
+        if disable_ep
+        else (dp_size if dp_size is not None else get_dp_group().world_size)
+    )
     pcp_size_ = pcp_size if pcp_size is not None else get_pcp_group().world_size
-    sp_size = tp_size_ if is_sequence_parallel else 1
+    sp_size = tp_size_ if (is_sequence_parallel and not disable_ep) else 1
 
     moe_parallel_config = FusedMoEParallelConfig.make(
         tp_size_=tp_size_,
@@ -67,9 +72,12 @@ def make_parallel_config(
         dp_size_=dp_size_,
         sp_size_=sp_size,
         vllm_parallel_config=parallel_config,
+        disable_ep=disable_ep,
     )
 
-    assert moe_parallel_config.is_sequence_parallel == is_sequence_parallel
+    assert moe_parallel_config.is_sequence_parallel == (
+        is_sequence_parallel and not disable_ep
+    )
 
     logger.debug("FusedMoEParallelConfig = %s", str(moe_parallel_config))
 
@@ -149,6 +157,7 @@ def FusedMoEFactory(
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
     intermediate_size_unpadded: int | None = None,
+    disable_ep: bool = False,
 ) -> MoERunner:
     """Factory function for creating MoE execution pipeline.
 
@@ -253,6 +262,7 @@ def FusedMoEFactory(
         pcp_size=pcp_size,
         is_sequence_parallel=is_sequence_parallel,
         parallel_config=vllm_config.parallel_config,
+        disable_ep=disable_ep,
     )
 
     # Resolve the deferred all-reduce request against the parallel config.

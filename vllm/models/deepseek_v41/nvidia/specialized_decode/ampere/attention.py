@@ -123,6 +123,27 @@ class AmpereCompressor(DeepseekCompressor):
         )
 
 
+class _TpLinearHolder:
+    """Lightweight holder for TP-sliced Marlin MXFP8 views of replicated weights."""
+
+    def __init__(
+        self,
+        size_k: int,
+        size_n: int,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        workspace: torch.Tensor | None,
+    ) -> None:
+        self.input_size_per_partition = size_k
+        self.output_size_per_partition = size_n
+        self.weight = weight
+        self.weight_scale = weight_scale
+        self.workspace = workspace
+        self.bias = None
+        self.gather_output = False
+        self._dense_mxfp8_ok = False
+
+
 class DeepseekV41AmpereAttention(DeepseekV4Attention):
     """DeepSeek-V4.1 attention on SM80 (A100)."""
 
@@ -165,6 +186,142 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
             if not prepare_woa_mxfp8_marlin(self.wo_a, self.n_local_groups):
                 _scale_bf16_ok(self.wo_a.weight_scale)
                 warmup_thin_woa_mxfp8(weight.device, self.n_local_groups)
+        self._tp_sliced_ready = False
+        self._prepare_tp_sliced_decode()
+
+    def _prepare_tp_sliced_decode(self) -> None:
+        """Prepare TP=2 half-head views/slices for zero-overhead decode when
+        encoder layers use replicated_attn for row-sharded prefill.
+
+        wo_a and wo_b slices are 100% zero-copy contiguous views (0 extra HBM);
+        only wq_b allocates a contiguous TP-local N-half (~21 MB/layer).
+        """
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        tp_size = get_tensor_model_parallel_world_size()
+        if (
+            not self.replicated_attn
+            or tp_size != 2
+            or self.n_local_heads % 2 != 0
+            or self.n_local_groups % 2 != 0
+            or not getattr(self.wo_a, "_woa_marlin", False)
+            or not hasattr(self.wo_b, "weight_scale")
+        ):
+            return
+        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
+        from vllm.models.deepseek_v41.attention import _FusedWqBIdxHolder
+
+        tp_rank = get_tensor_model_parallel_rank()
+        half_heads = self.n_local_heads // 2
+        half_groups = self.n_local_groups // 2
+        n1_half = half_heads * self.head_dim
+
+        # wo_b Marlin weight is [K/16, 4*N] and scale is [K/32, N] -> K-half is
+        # a contiguous zero-copy slice!
+        wo_b_k = self.wo_b.input_size_per_partition
+        wo_b_n = self.wo_b.output_size_per_partition
+        if (
+            wo_b_k % 64 != 0
+            or self.wo_b.weight.shape != (wo_b_k // 16, 4 * wo_b_n)
+            or self.wo_b.weight_scale.shape != (wo_b_k // 32, wo_b_n)
+        ):
+            return
+        k_half = wo_b_k // 2
+        wob_w = self.wo_b.weight[
+            tp_rank * (k_half // 16) : (tp_rank + 1) * (k_half // 16)
+        ]
+        wob_s = self.wo_b.weight_scale[
+            tp_rank * (k_half // 32) : (tp_rank + 1) * (k_half // 32)
+        ]
+        if not (wob_w.is_contiguous() and wob_s.is_contiguous()):
+            return
+        wo_b_holder = _TpLinearHolder(
+            size_k=k_half,
+            size_n=wo_b_n,
+            weight=wob_w,
+            weight_scale=wob_s,
+            workspace=getattr(self.wo_b, "workspace", None),
+        )
+        dsv41_dense_mxfp8.prepare(wo_b_holder)
+
+        # wq_b Marlin weight is [K/16, 4*N] -> slice TP-local N-half (and keep
+        # full indexer.wq_b fused when present).
+        if self._wq_b_idx_fused:
+            holder_full = self._wq_b_idx_layer
+            w_full = self._wq_b_idx_weight
+            s_full = self._wq_b_idx_scale
+            assert holder_full is not None and w_full is not None and s_full is not None
+            size_k = holder_full.input_size_per_partition
+            n1_full = holder_full.n1
+            n2 = holder_full.n2
+            if n1_full != 2 * n1_half:
+                return
+            w_q_tp = w_full[:, tp_rank * 4 * n1_half : (tp_rank + 1) * 4 * n1_half]
+            w_idx = w_full[:, 4 * n1_full :]
+            s_u8 = s_full.view(torch.uint8)
+            s_q_tp = s_u8[:, tp_rank * n1_half : (tp_rank + 1) * n1_half]
+            s_idx = s_u8[:, n1_full :]
+            w_tp = torch.cat([w_q_tp, w_idx], dim=1).contiguous()
+            s_tp = torch.cat([s_q_tp, s_idx], dim=1).contiguous().view(s_full.dtype)
+            wq_holder = _FusedWqBIdxHolder(
+                size_k=size_k,
+                n1=n1_half,
+                n2=n2,
+                weight=w_tp,
+                weight_scale=s_tp,
+                workspace=holder_full.workspace,
+            )
+            dsv41_dense_mxfp8.prepare(wq_holder)
+            self._tp_wq_b_fused = True
+            self._tp_wq_b_holder: Any = wq_holder
+        else:
+            if not hasattr(self.wq_b, "weight_scale"):
+                return
+            size_k = self.wq_b.input_size_per_partition
+            n1_full = self.wq_b.output_size_per_partition
+            if (
+                n1_full != 2 * n1_half
+                or self.wq_b.weight.shape != (size_k // 16, 4 * n1_full)
+                or self.wq_b.weight_scale.shape != (size_k // 32, n1_full)
+            ):
+                return
+            w_tp = self.wq_b.weight[
+                :, tp_rank * 4 * n1_half : (tp_rank + 1) * 4 * n1_half
+            ].contiguous()
+            s_tp = (
+                self.wq_b.weight_scale.view(torch.uint8)[
+                    :, tp_rank * n1_half : (tp_rank + 1) * n1_half
+                ]
+                .contiguous()
+                .view(self.wq_b.weight_scale.dtype)
+            )
+            wq_holder = _TpLinearHolder(
+                size_k=size_k,
+                size_n=n1_half,
+                weight=w_tp,
+                weight_scale=s_tp,
+                workspace=getattr(self.wq_b, "workspace", None),
+            )
+            dsv41_dense_mxfp8.prepare(wq_holder)
+            self._tp_wq_b_fused = False
+            self._tp_wq_b_holder = wq_holder
+
+        self._tp_n_heads = half_heads
+        self._tp_n_groups = half_groups
+        self._tp_attn_sink = self.attn_sink[
+            tp_rank * half_heads : (tp_rank + 1) * half_heads
+        ].contiguous()
+        self._tp_wo_a_weight = self.wo_a.weight[
+            tp_rank * half_groups : (tp_rank + 1) * half_groups
+        ]
+        self._tp_wo_a_scale = self.wo_a.weight_scale[
+            tp_rank * half_groups : (tp_rank + 1) * half_groups
+        ]
+        self._tp_wo_b_holder = wo_b_holder
+        self._tp_sliced_ready = True
 
     def _o_proj(
         self,
@@ -309,6 +466,12 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     if topk_cache is not None and cache_key is not None:
                         topk_cache[cache_key] = (compressed_indices, compressed_lens)
                 compressed_cache = self._compressed_kv_cache()
+            sink = (
+                self._tp_attn_sink
+                if getattr(self, "_tp_sliced_ready", False)
+                and q.shape[1] == self._tp_n_heads
+                else self.attn_sink[: self.n_local_heads]
+            )
             sparse_mla(
                 q[rows],
                 self.swa_cache_layer.kv_cache,
@@ -317,7 +480,7 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                 compressed_cache,
                 compressed_indices,
                 compressed_lens,
-                self.attn_sink[: self.n_local_heads],
+                sink,
                 self.scale,
                 positions[rows],
                 rope_table_f32(self.rotary_emb),
@@ -332,7 +495,7 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         r_lo: int,
         r_hi: int,
     ) -> None:
-        """Sparse MLA for ONLY local prefill query rows [r_lo, r_hi) with all heads."""
+        """Sparse MLA for ONLY local prefill or decode query rows [r_lo, r_hi) with all heads."""
         if r_hi <= r_lo:
             return
         forward_context = get_forward_context()
@@ -341,14 +504,22 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         swa_metadata = cast(
             "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata.num_decode_tokens == 0
-        assert swa_metadata.prefill_swa_indices is not None
-        assert swa_metadata.prefill_swa_lens is not None
         rows = slice(r_lo, r_hi)
-        swa_indices = swa_metadata.prefill_swa_indices.view(
-            swa_metadata.num_prefill_tokens, -1
-        )[rows]
-        swa_lens = swa_metadata.prefill_swa_lens[rows].contiguous()
+        if swa_metadata.num_decode_tokens == 0:
+            assert swa_metadata.prefill_swa_indices is not None
+            assert swa_metadata.prefill_swa_lens is not None
+            swa_indices = swa_metadata.prefill_swa_indices.view(
+                swa_metadata.num_prefill_tokens, -1
+            )[rows]
+            swa_lens = swa_metadata.prefill_swa_lens[rows].contiguous()
+        else:
+            assert swa_metadata.num_prefill_tokens == 0
+            assert swa_metadata.decode_swa_indices is not None
+            assert swa_metadata.decode_swa_lens is not None
+            swa_indices = swa_metadata.decode_swa_indices.view(
+                swa_metadata.num_decode_tokens, -1
+            )[rows]
+            swa_lens = swa_metadata.decode_swa_lens[rows].contiguous()
 
         compressed_metadata = (
             cast(
@@ -576,3 +747,255 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
 
         if q_loc is not None and valid > 0:
             self.forward_mqa_row_sharded(q_loc, pos_loc, attn_out_loc, r_lo, r_hi)
+
+    def _wq_b_tp_proj(self, qr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run TP-sliced wq_b (and fused indexer.wq_b when present) for decode."""
+        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+            apply_mxfp8_marlin_linear,
+        )
+
+        holder = self._tp_wq_b_holder
+        size_k = holder.input_size_per_partition
+        if self._tp_wq_b_fused:
+            n1, n2 = holder.n1, holder.n2
+            if holder._dense_mxfp8_ok:
+                split_out = dsv41_dense_mxfp8.try_apply_split(
+                    qr, holder.weight, holder.weight_scale, n1, n2, size_k
+                )
+                if split_out is not None:
+                    return split_out
+            out = apply_mxfp8_marlin_linear(
+                input=qr,
+                weight=holder.weight,
+                weight_scale=holder.weight_scale,
+                workspace=holder.workspace,
+                size_n=n1 + n2,
+                size_k=size_k,
+                bias=None,
+            )
+            return out[..., :n1].contiguous(), out[..., n1:].contiguous()
+
+        size_n = holder.output_size_per_partition
+        if holder._dense_mxfp8_ok:
+            res = dsv41_dense_mxfp8.try_apply(qr, holder, size_n, size_k, None)
+            if res is not None:
+                return res, None
+        return (
+            apply_mxfp8_marlin_linear(
+                input=qr,
+                weight=holder.weight,
+                weight_scale=holder.weight_scale,
+                workspace=holder.workspace,
+                size_n=size_n,
+                size_k=size_k,
+                bias=None,
+            ),
+            None,
+        )
+
+    def _o_proj_tp_sliced(self, attn_out: torch.Tensor) -> torch.Tensor:
+        """Run TP-sliced wo_a (4 groups) + wo_b (K=4096) returning unreduced TP partial."""
+        from vllm.model_executor.kernels.linear.mxfp8 import dsv41_dense_mxfp8
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+            apply_mxfp8_marlin_linear,
+        )
+        from vllm.v1.attention.ops.dsv41_thin_woa import thin_woa_marlin
+
+        num_tokens = attn_out.shape[0]
+        o = attn_out.view(num_tokens, self._tp_n_groups, -1)
+        z = thin_woa_marlin(o, self._tp_wo_a_weight, self._tp_wo_a_scale).reshape(
+            num_tokens, -1
+        )
+        holder = self._tp_wo_b_holder
+        size_n = holder.output_size_per_partition
+        size_k = holder.input_size_per_partition
+        if holder._dense_mxfp8_ok:
+            res = dsv41_dense_mxfp8.try_apply(z, holder, size_n, size_k, None)
+            if res is not None:
+                return res
+        return apply_mxfp8_marlin_linear(
+            input=z,
+            weight=holder.weight,
+            weight_scale=holder.weight_scale,
+            workspace=holder.workspace,
+            size_n=size_n,
+            size_k=size_k,
+            bias=None,
+        )
+
+    def forward_preproj(
+        self,
+        positions: torch.Tensor,
+        qr_kv: torch.Tensor,
+        kv_score: torch.Tensor | None,
+        indexer_weights: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Decoder/standard attention taking pre-projected (post-AG) input projections."""
+        attn_out = self._alloc_attn_out(qr_kv.shape[0], qr_kv)
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        self._prepare_and_attn(
+            qr,
+            qr,
+            kv,
+            qr_scale,
+            kv_score,
+            indexer_weights,
+            positions,
+            attn_out,
+        )
+        return self._o_proj(attn_out, positions)
+
+    def forward_tp_sliced(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        """TP=2 sharded attention forward using half-head views of replicated weights.
+
+        Bit-exact and memory-traffic-identical to non-replicated TP=2 decode,
+        returning the unreduced [M, H] partial for caller's sp_reduce_scatter.
+        """
+        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+            hidden_states
+        )
+        return self.forward_tp_sliced_preproj(
+            positions, qr_kv, kv_score, indexer_weights
+        )
+
+    def forward_tp_sliced_preproj(
+        self,
+        positions: torch.Tensor,
+        qr_kv: torch.Tensor,
+        kv_score: torch.Tensor | None,
+        indexer_weights: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """TP=2 sharded attention forward from pre-projected (post-AG) qkv_a/kv_score/idx_w."""
+        from vllm.models.deepseek_v41.attention import _dsv41_swa_ops
+        from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+
+        num_tokens = qr_kv.shape[0]
+        attn_out = torch.empty(
+            (num_tokens, self._tp_n_heads, self.head_dim),
+            dtype=qr_kv.dtype,
+            device=qr_kv.device,
+        )
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        assert isinstance(qr, torch.Tensor)
+        hidden_states = qr
+
+        attn_metadata = get_forward_context().attn_metadata
+        indexer = self.indexer
+        compressor = self.compressor
+        aux_streams = self.aux_stream_list
+        aux_stream = (
+            aux_streams[0] if aux_streams is not None and not self.use_pcp else None
+        )
+        precomputed_index_q: torch.Tensor | None = None
+
+        def project_query_and_cache_kv() -> torch.Tensor:
+            nonlocal precomputed_index_q
+            q_raw, precomputed_index_q = self._wq_b_tp_proj(qr)
+            from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                _ops_r2,
+                fire_pending_mhc_coeff,
+            )
+
+            fire_pending_mhc_coeff(qr.device)
+            q = q_raw.view(-1, self._tp_n_heads, self.head_dim)
+            if not isinstance(attn_metadata, dict):
+                return q
+            swa_metadata = cast(
+                "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+            )
+            swa_kv_cache = self.swa_cache_layer.kv_cache
+            swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
+            cos_sin_cache = self.rotary_emb.cos_sin_cache
+            slot_mapping = swa_metadata.slot_mapping
+            r2 = _ops_r2()
+            if (
+                r2 is not None
+                and hasattr(r2, "fast_qrope_kv_mxfp8_insert")
+                and self.kv_mxfp8
+                and q.is_contiguous()
+                and kv.is_contiguous()
+                and cos_sin_cache.dtype == torch.float32
+                and cos_sin_cache.shape[1] == 64
+            ):
+                r2.fast_qrope_kv_mxfp8_insert(
+                    q,
+                    kv,
+                    swa_kv_cache_2d,
+                    slot_mapping,
+                    positions,
+                    cos_sin_cache,
+                    swa_metadata.block_size,
+                )
+                return q
+            return _dsv41_swa_ops().fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                q,
+                kv,
+                swa_kv_cache_2d,
+                slot_mapping,
+                positions,
+                cos_sin_cache,
+                self._tp_n_heads,
+                self.eps,
+                swa_metadata.block_size,
+                False,
+                self.kv_mxfp8,
+                True,
+                False,
+            )
+
+        latent: torch.Tensor | None = None
+        if compressor is not None:
+            assert kv_score is not None
+            q, latent = maybe_execute_in_parallel(
+                project_query_and_cache_kv,
+                lambda: compressor(kv_score, positions),
+                self.ln_events[0],
+                self.ln_events[1],
+                aux_stream,
+            )
+        else:
+            q = project_query_and_cache_kv()
+
+        def prepare_indexer():
+            if indexer is None:
+                return None, None, None
+            return indexer(
+                qr,
+                latent,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                qr_scale,
+                cache_latent=latent,
+                cache_positions=positions,
+                precomputed_index_q=precomputed_index_q,
+            )
+
+        if compressor is not None:
+            indexer_result, _ = maybe_execute_in_parallel(
+                prepare_indexer,
+                lambda: compressor.insert_cache(latent, positions, self.rotary_emb),
+                self.ln_events[0],
+                self.ln_events[1],
+                aux_stream,
+            )
+        else:
+            indexer_result = prepare_indexer()
+        index_q, index_q_scale, index_weights_out = indexer_result
+
+        self._sparse_indexer_and_attn(
+            hidden_states,
+            index_q,
+            index_q_scale,
+            index_weights_out,
+            q,
+            kv,
+            positions,
+            attn_out,
+        )
+        return self._o_proj_tp_sliced(attn_out)

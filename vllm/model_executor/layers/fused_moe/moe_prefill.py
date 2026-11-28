@@ -14,7 +14,7 @@ from . import moe_split_align as split
 
 _TABLES = {}
 
-_MIN_M = {384: 512, 128: 1024, 96: 1024, 32: 2048}
+_MIN_M = {384: 512, 128: 1024, 96: 1024, 68: 4096, 66: 4096, 64: 4096, 32: 2048}
 _SUPPORTED_TOPK = (3, 6)
 
 
@@ -52,7 +52,7 @@ def eligible(
     if ni not in (2304, 1152, 576):
         return False
     return (
-        min_m <= x.shape[0] <= 8192
+        min_m <= x.shape[0] <= 12288
         and x.shape[1] == 5120
         and tuple(w1.shape) == (E, 320, 4 * ni)
         and tuple(w2.shape) == (E, ni // 16, 10240)

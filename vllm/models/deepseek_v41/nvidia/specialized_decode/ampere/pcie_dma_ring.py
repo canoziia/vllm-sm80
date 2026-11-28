@@ -105,6 +105,9 @@ class PcieDmaRing:
         next_slab_ptr: int,
         next_flags_ptr: int,
         prev_flags_ptr: int,
+        ccw_chan_id: int = -1,
+        ccw_max_chunk_bytes: int = 0,
+        ccw_ptrs: tuple[int, ...] = (),
     ) -> None:
         self._ext = ext
         self.chan_id = chan_id
@@ -118,6 +121,9 @@ class PcieDmaRing:
         self._next_slab_ptr = next_slab_ptr
         self._next_flags_ptr = next_flags_ptr
         self._prev_flags_ptr = prev_flags_ptr
+        self.ccw_chan_id = ccw_chan_id
+        self.ccw_max_chunk_bytes = ccw_max_chunk_bytes
+        self._ccw_ptrs = ccw_ptrs
 
     def supports_full(self, x: torch.Tensor) -> bool:
         if (
@@ -154,6 +160,47 @@ class PcieDmaRing:
         s = stream if stream is not None else torch.cuda.current_stream(self.device)
         self._ext.ce_reduce_scatter(self.chan_id, inp, out, int(s.cuda_stream))
 
+    def supports_full_int8(self, x: torch.Tensor) -> bool:
+        if (
+            not hasattr(self._ext, "ce_reduce_scatter_int8")
+            or x.dtype != torch.bfloat16
+            or not x.is_cuda
+            or not x.is_contiguous()
+            or x.device != self.device
+        ):
+            return False
+        numel = x.numel()
+        if numel == 0 or (numel % (self.world * 32)) != 0:
+            return False
+        chunk_elems = numel // self.world
+        packed_bytes = chunk_elems + (chunk_elems // 32) * 2
+        return packed_bytes <= self.max_chunk_bytes
+
+    def reduce_scatter_int8(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        q_scratch: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        if (
+            self.ccw_chan_id >= 0
+            and hasattr(self._ext, "ce_reduce_scatter_int8_bidir")
+            and (inp.numel() % (self.world * 64)) == 0
+        ):
+            half_elems = inp.numel() // (self.world * 2)
+            packed = half_elems + (half_elems // 32) * 2
+            stride = (packed + 15) & ~15
+            if packed <= self.ccw_max_chunk_bytes and q_scratch.numel() >= 2 * stride:
+                self._ext.ce_reduce_scatter_int8_bidir(
+                    self.chan_id, self.ccw_chan_id, inp, out, q_scratch, int(s.cuda_stream)
+                )
+                return
+        self._ext.ce_reduce_scatter_int8(
+            self.chan_id, inp, out, q_scratch, int(s.cuda_stream)
+        )
+
     def all_gather(
         self,
         shard: torch.Tensor,
@@ -161,6 +208,17 @@ class PcieDmaRing:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        nbytes = shard.numel() * shard.element_size()
+        if (
+            self.ccw_chan_id >= 0
+            and hasattr(self._ext, "ce_all_gather_bidir")
+            and (nbytes % 32) == 0
+            and (nbytes // 2) <= self.ccw_max_chunk_bytes
+        ):
+            self._ext.ce_all_gather_bidir(
+                self.chan_id, self.ccw_chan_id, shard, out, int(s.cuda_stream)
+            )
+            return
         self._ext.ce_all_gather(self.chan_id, shard, out, int(s.cuda_stream))
 
     def supports_shard_int8(self, shard: torch.Tensor) -> bool:
@@ -250,7 +308,7 @@ def get_or_init_pcie_dma_ring(
         return None
 
     # 2. Size O(1) triple-buffered slab (K=3 fixed slots independent of world_size).
-    cap_tokens = max(1024, min(int(max_tokens), 8192))
+    cap_tokens = max(1024, min(int(max_tokens), 4096 * world))
     aligned_tokens = ((cap_tokens + world - 1) // world) * world
     chunk_rows = aligned_tokens // world
     max_chunk_bytes = chunk_rows * hidden_size * 2
@@ -300,6 +358,42 @@ def get_or_init_pcie_dma_ring(
             next_flags_ptr,
             prev_flags_ptr,
         )
+        ccw_chan_id = -1
+        ccw_max_chunk_bytes = 0
+        ccw_ptrs: tuple[int, ...] = ()
+        if (
+            world >= 3
+            and hasattr(ext, "ce_all_gather_bidir")
+            and os.environ.get("VLLM_DSV41_EP_DMA_BIDIR", "0") == "1"
+        ):
+            ccw_max_chunk_bytes = (((max_chunk_bytes + 1) // 2) + 15) & ~15
+            ccw_slab_bytes = num_slots * ccw_max_chunk_bytes
+            c_loc_slab = int(ext.alloc_ipc_buffer(ccw_slab_bytes))
+            c_loc_flags = int(ext.alloc_ipc_buffer(flags_bytes))
+            hc_slab = ext.get_ipc_handle_bytes(c_loc_slab)
+            hc_flags = ext.get_ipc_handle_bytes(c_loc_flags)
+            all_c_slabs: list[Any] = [None] * world
+            all_c_flags: list[Any] = [None] * world
+            dist.all_gather_object(all_c_slabs, hc_slab, group=cpu_group)
+            dist.all_gather_object(all_c_flags, hc_flags, group=cpu_group)
+            # CCW ring: next is prev_rank, prev is next_rank!
+            c_next_slab = int(ext.open_ipc_handle_bytes(all_c_slabs[prev_rank]))
+            c_next_flags = int(ext.open_ipc_handle_bytes(all_c_flags[prev_rank]))
+            c_prev_flags = int(ext.open_ipc_handle_bytes(all_c_flags[next_rank]))
+            ccw_chan_id = _NEXT_CHAN_ID
+            _NEXT_CHAN_ID += 1
+            ext.init_channel(
+                ccw_chan_id,
+                rank,
+                world,
+                ccw_max_chunk_bytes,
+                c_loc_slab,
+                c_next_slab,
+                c_loc_flags,
+                c_next_flags,
+                c_prev_flags,
+            )
+            ccw_ptrs = (c_loc_slab, c_loc_flags, c_next_slab, c_next_flags, c_prev_flags)
         dist.barrier(group=cpu_group)
     except Exception as exc:
         if prev_flags_ptr and prev_flags_ptr != next_flags_ptr:
@@ -331,14 +425,301 @@ def get_or_init_pcie_dma_ring(
         next_slab_ptr=next_slab_ptr,
         next_flags_ptr=next_flags_ptr,
         prev_flags_ptr=prev_flags_ptr,
+        ccw_chan_id=ccw_chan_id,
+        ccw_max_chunk_bytes=ccw_max_chunk_bytes,
+        ccw_ptrs=ccw_ptrs,
     )
     _CHANNELS[key] = ring
+    hw_ok = bool(ext.hw_memops_ready()) if hasattr(ext, "hw_memops_ready") else False
     logger.info_once(
-        "DSV4.1 Prefill: Copy-Engine Ring DMA enabled (world=%d, slots=%d, "
-        "max_tokens=%d, slab=%.1f MiB/rank).",
+        "DSV4.1 Prefill: Copy-Engine Ring DMA enabled (world=%d, bidir=%s, hw_memops=%s, "
+        "slots=%d, max_tokens=%d, slab=%.1f MiB/rank).",
         world,
+        ccw_chan_id >= 0,
+        hw_ok,
         num_slots,
         aligned_tokens,
         slab_bytes / (1024 * 1024),
     )
     return ring
+
+
+_A2A_CHANNELS: dict[tuple[int, int, int], "CeA2aChannel | None"] = {}
+_RING_CG_CHANNELS: dict[tuple[int, int], "CeRingCgChannel | None"] = {}
+
+
+class CeA2aChannel:
+    """Copy-Engine P2P All-To-All channel (zero SM usage, CUDA-Graph safe)."""
+
+    def __init__(
+        self,
+        *,
+        ext: Any,
+        chan_id: int,
+        rank: int,
+        world: int,
+        max_peer_bytes: int,
+        device: torch.device,
+        ptrs: tuple[int, ...],
+    ) -> None:
+        self._ext = ext
+        self.chan_id = chan_id
+        self.rank = rank
+        self.world = world
+        self.max_peer_bytes = max_peer_bytes
+        self.device = device
+        self._ptrs = ptrs
+
+    def supports(self, send_buf: torch.Tensor) -> bool:
+        if not send_buf.is_cuda or not send_buf.is_contiguous() or send_buf.device != self.device:
+            return False
+        total = send_buf.numel() * send_buf.element_size()
+        if total <= 0 or (total % self.world) != 0:
+            return False
+        return (total // self.world) <= self.max_peer_bytes
+
+    def all_to_all(
+        self,
+        send_buf: torch.Tensor,
+        recv_buf: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        self._ext.ce_all_to_all(self.chan_id, send_buf, recv_buf, int(s.cuda_stream))
+
+
+def get_or_init_ce_a2a(
+    group: Any,
+    *,
+    max_peer_bytes: int,
+) -> CeA2aChannel | None:
+    """Initialize a Copy-Engine P2P All-To-All channel for `group`."""
+    global _NEXT_CHAN_ID
+    world = group.world_size
+    if world < 2 or world > 8:
+        return None
+    rank = group.rank_in_group
+    device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    aligned_bytes = ((max_peer_bytes + 15) // 16) * 16
+    key = (id(group.cpu_group), world, aligned_bytes)
+    if key in _A2A_CHANNELS:
+        return _A2A_CHANNELS[key]
+
+    ext = _load_ext()
+    if ext is None or not hasattr(ext, "init_a2a_channel"):
+        _A2A_CHANNELS[key] = None
+        return None
+
+    cpu_group = group.cpu_group
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    all_devs: list[Any] = [None] * world
+    dist.all_gather_object(all_devs, dev_idx, group=cpu_group)
+    p2p_ok = all(
+        bool(ext.can_access_peer(dev_idx, int(d)))
+        for p, d in enumerate(all_devs)
+        if p != rank
+    )
+    all_ok: list[Any] = [None] * world
+    dist.all_gather_object(all_ok, p2p_ok, group=cpu_group)
+    if not all(all_ok):
+        _A2A_CHANNELS[key] = None
+        return None
+
+    slab_bytes = world * aligned_bytes
+    flags_bytes = 4096
+    loc_slab = loc_flags = 0
+    opened: list[int] = []
+    try:
+        loc_slab = int(ext.alloc_ipc_buffer(slab_bytes))
+        loc_flags = int(ext.alloc_ipc_buffer(flags_bytes))
+        all_slabs: list[Any] = [None] * world
+        all_flags: list[Any] = [None] * world
+        dist.all_gather_object(all_slabs, ext.get_ipc_handle_bytes(loc_slab), group=cpu_group)
+        dist.all_gather_object(all_flags, ext.get_ipc_handle_bytes(loc_flags), group=cpu_group)
+        peer_slabs: list[int] = []
+        peer_flags: list[int] = []
+        for p in range(world):
+            if p == rank:
+                peer_slabs.append(loc_slab)
+                peer_flags.append(loc_flags)
+            else:
+                ps = int(ext.open_ipc_handle_bytes(all_slabs[p]))
+                pf = int(ext.open_ipc_handle_bytes(all_flags[p]))
+                opened.extend([ps, pf])
+                peer_slabs.append(ps)
+                peer_flags.append(pf)
+        chan_id = _NEXT_CHAN_ID
+        _NEXT_CHAN_ID += 1
+        ext.init_a2a_channel(chan_id, rank, world, aligned_bytes, peer_slabs, peer_flags)
+        dist.barrier(group=cpu_group)
+    except Exception as exc:
+        for ptr in opened:
+            ext.close_ipc_handle(ptr)
+        if loc_slab:
+            ext.free_ipc_buffer(loc_slab)
+        if loc_flags:
+            ext.free_ipc_buffer(loc_flags)
+        logger.warning_once("DSV4.1 CE A2A init failed (world=%d): %s", world, exc)
+        _A2A_CHANNELS[key] = None
+        return None
+
+    ch = CeA2aChannel(
+        ext=ext,
+        chan_id=chan_id,
+        rank=rank,
+        world=world,
+        max_peer_bytes=aligned_bytes,
+        device=device,
+        ptrs=(loc_slab, loc_flags, *opened),
+    )
+    _A2A_CHANNELS[key] = ch
+    logger.info_once(
+        "DSV4.1 Copy-Engine P2P A2A enabled (world=%d, max_peer=%.2f MiB, slab=%.2f MiB/rank).",
+        world,
+        aligned_bytes / (1024 * 1024),
+        slab_bytes / (1024 * 1024),
+    )
+    return ch
+
+
+class CeRingCgChannel:
+    """CUDA-Graph-safe self-resetting 6-GPU Unidir Ring Copy-Engine DMA channel."""
+
+    def __init__(
+        self,
+        *,
+        ext: Any,
+        ag_chan_id: int,
+        rs_chan_id: int,
+        rank: int,
+        max_chunk_bytes: int,
+        device: torch.device,
+        ptrs: tuple[int, ...],
+    ) -> None:
+        self._ext = ext
+        self.ag_chan_id = ag_chan_id
+        self.rs_chan_id = rs_chan_id
+        self.rank = rank
+        self.world = 6
+        self.max_chunk_bytes = max_chunk_bytes
+        self.device = device
+        self._ptrs = ptrs
+
+    def all_gather(
+        self,
+        shard: torch.Tensor,
+        out: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        self._ext.ce_all_gather_ring_cg(self.ag_chan_id, shard, out, int(s.cuda_stream))
+
+    def reduce_scatter_int8(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        q_scratch: torch.Tensor,
+        add_in: torch.Tensor | None = None,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        s = stream if stream is not None else torch.cuda.current_stream(self.device)
+        self._ext.ce_reduce_scatter_int8_ring_cg(
+            self.rs_chan_id, inp, out, q_scratch, add_in, int(s.cuda_stream)
+        )
+
+
+def get_or_init_ep_ring_cg(
+    ep_group: Any,
+    *,
+    max_rows_per_rank: int = 384,
+    max_row_bytes: int = 5504,
+) -> CeRingCgChannel | None:
+    """Initialize dedicated CUDA-Graph-safe 6-GPU Unidir Ring CE-DMA channels for AG & RS."""
+    global _NEXT_CHAN_ID
+    world = ep_group.world_size
+    if world != 6:
+        return None
+    rank = ep_group.rank_in_group
+    device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    max_chunk_bytes = ((max_rows_per_rank * max_row_bytes + 15) // 16) * 16
+    key = (id(ep_group.cpu_group), max_chunk_bytes)
+    if key in _RING_CG_CHANNELS:
+        return _RING_CG_CHANNELS[key]
+
+    ext = _load_ext()
+    if (
+        ext is None
+        or not hasattr(ext, "ce_all_gather_ring_cg")
+        or not hasattr(ext, "ce_reduce_scatter_int8_ring_cg")
+    ):
+        _RING_CG_CHANNELS[key] = None
+        return None
+
+    cpu_group = ep_group.cpu_group
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    all_devs: list[Any] = [None] * world
+    dist.all_gather_object(all_devs, dev_idx, group=cpu_group)
+    p2p_ok = all(
+        bool(ext.can_access_peer(dev_idx, int(d)))
+        for p, d in enumerate(all_devs)
+        if p != rank
+    )
+    all_ok: list[Any] = [None] * world
+    dist.all_gather_object(all_ok, p2p_ok, group=cpu_group)
+    if not all(all_ok):
+        _RING_CG_CHANNELS[key] = None
+        return None
+
+    num_slots = int(ext.twotier_num_slots())
+    slab_bytes = num_slots * max_chunk_bytes
+    flags_bytes = 4096
+    all_ptrs: list[int] = []
+    cids: list[int] = []
+    try:
+        for _ in range(2):  # separate AG & RS channels so ACK masks never collide
+            loc_slab = int(ext.alloc_ipc_buffer(slab_bytes))
+            loc_flags = int(ext.alloc_ipc_buffer(flags_bytes))
+            all_ptrs.extend([loc_slab, loc_flags])
+            slabs_h: list[Any] = [None] * world
+            flags_h: list[Any] = [None] * world
+            dist.all_gather_object(slabs_h, ext.get_ipc_handle_bytes(loc_slab), group=cpu_group)
+            dist.all_gather_object(flags_h, ext.get_ipc_handle_bytes(loc_flags), group=cpu_group)
+            peer_slabs = []
+            peer_flags = []
+            for p in range(world):
+                if p == rank:
+                    peer_slabs.append(loc_slab)
+                    peer_flags.append(loc_flags)
+                else:
+                    ps = int(ext.open_ipc_handle_bytes(slabs_h[p]))
+                    pf = int(ext.open_ipc_handle_bytes(flags_h[p]))
+                    all_ptrs.extend([ps, pf])
+                    peer_slabs.append(ps)
+                    peer_flags.append(pf)
+            cid = _NEXT_CHAN_ID
+            _NEXT_CHAN_ID += 1
+            ext.init_twotier_channel(cid, rank, max_chunk_bytes, peer_slabs, peer_flags)
+            cids.append(cid)
+        dist.barrier(group=cpu_group)
+    except Exception as exc:
+        logger.warning_once("DSV4.1 EP Ring-CG CE-DMA init failed: %s", exc)
+        _RING_CG_CHANNELS[key] = None
+        return None
+
+    ch = CeRingCgChannel(
+        ext=ext,
+        ag_chan_id=cids[0],
+        rs_chan_id=cids[1],
+        rank=rank,
+        max_chunk_bytes=max_chunk_bytes,
+        device=device,
+        ptrs=tuple(all_ptrs),
+    )
+    _RING_CG_CHANNELS[key] = ch
+    logger.info_once(
+        "DSV4.1 EP=6 CUDA-Graph-safe Ring CE-DMA enabled (max_rows=%d, slab=%.1f MiB x2/rank).",
+        max_rows_per_rank,
+        slab_bytes / (1024 * 1024),
+    )
+    return ch
+

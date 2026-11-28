@@ -90,6 +90,26 @@ logger = init_logger(__name__)
 _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
 
 
+def _dspark_disable_ep(vllm_config: VllmConfig, config) -> bool:
+    """Keep DSpark's 3 layers on local TP (EP=1, DP=1 per replica) when the
+    backbone runs multi-DP EP (e.g. TP2xDP3xEP6) or when the draft expert count
+    is not divisible by EP size, eliminating cross-DP draft communication and
+    uneven expert sharding."""
+    parallel = vllm_config.parallel_config
+    if not parallel.enable_expert_parallel:
+        return False
+    mode = os.environ.get("VLLM_DSV41_DSPARK_DISABLE_EP", "auto").strip().lower()
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if parallel.data_parallel_size > 1:
+        return True
+    n_draft = getattr(config, "dspark_n_routed_experts", 0) or config.n_routed_experts
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size
+    return ep_size > 1 and (n_draft % ep_size != 0)
+
+
 class DSparkDeepseekV4Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -103,7 +123,15 @@ class DSparkDeepseekV4Model(nn.Module):
         self.num_hidden_layers = config.num_hidden_layers
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
         self.use_mega_gate = _use_mega_gate(vllm_config)
-        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self.dspark_disable_ep = _dspark_disable_ep(vllm_config, config)
+        self.use_sequence_parallel = (
+            False if self.dspark_disable_ep else _use_sequence_parallel(vllm_config)
+        )
+        if self.dspark_disable_ep:
+            logger.info_once(
+                "DSpark: disabling EP on draft layers (local TP=%d, EP=1, DP=1 per replica).",
+                vllm_config.parallel_config.tensor_parallel_size,
+            )
 
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
@@ -161,6 +189,7 @@ class DSparkDeepseekV4Model(nn.Module):
                     run_gemm_rs=run_gemm_rs,
                     mhc_stream=mhc_stream,
                     fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    disable_ep=self.dspark_disable_ep,
                 )
                 for i in range(self.num_dspark_layers)
             ]

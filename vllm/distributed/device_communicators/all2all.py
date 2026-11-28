@@ -10,6 +10,323 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.distributed as dist
 
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ep_quant_bf16_to_int8_blk32_kernel(
+        x_ptr,
+        packed_ptr,
+        stride_xm,
+        stride_pm,
+        H: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g_tile = tl.program_id(1)
+        g_base = g_tile * GROUPS_PER_CTA
+        g_offs = g_base + tl.arange(0, GROUPS_PER_CTA)
+        c_offs = tl.arange(0, 32)
+        cols = g_offs[:, None] * 32 + c_offs[None, :]
+        vals = tl.load(
+            x_ptr + row.to(tl.int64) * stride_xm + cols.to(tl.int64)
+        ).to(tl.float32)
+        max_abs = tl.max(tl.abs(vals), axis=1)
+        scale = tl.maximum(max_abs / 127.0, 1e-7)
+        inv_scale = 1.0 / scale
+        q = tl.extra.cuda.libdevice.rint(vals * inv_scale[:, None])
+        q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8).to(tl.uint8, bitcast=True)
+        row_p = packed_ptr + row.to(tl.int64) * stride_pm
+        tl.store(row_p + cols.to(tl.int64), q)
+        scale_ptr = (row_p + H).to(tl.pointer_type(tl.float16))
+        tl.store(scale_ptr + g_offs.to(tl.int64), scale.to(tl.float16))
+
+    @triton.jit
+    def _ep_dequant_int8_blk32_to_bf16_kernel(
+        packed_ptr,
+        out_ptr,
+        stride_pm,
+        stride_om,
+        H: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g_tile = tl.program_id(1)
+        g_base = g_tile * GROUPS_PER_CTA
+        g_offs = g_base + tl.arange(0, GROUPS_PER_CTA)
+        c_offs = tl.arange(0, 32)
+        cols = g_offs[:, None] * 32 + c_offs[None, :]
+        row_p = packed_ptr + row.to(tl.int64) * stride_pm
+        q = tl.load(row_p + cols.to(tl.int64)).to(tl.int8, bitcast=True).to(tl.float32)
+        scale_ptr = (row_p + H).to(tl.pointer_type(tl.float16))
+        scale = tl.load(scale_ptr + g_offs.to(tl.int64)).to(tl.float32)
+        vals = (q * scale[:, None]).to(tl.bfloat16)
+        tl.store(out_ptr + row.to(tl.int64) * stride_om + cols.to(tl.int64), vals)
+
+    @triton.jit
+    def _ep_quant_bf16_to_int8_blk32_meta_kernel(
+        x_ptr,
+        tw_ptr,
+        tid_ptr,
+        packed_ptr,
+        stride_xm,
+        stride_twm,
+        stride_tidm,
+        stride_pm,
+        H: tl.constexpr,
+        TOPK: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g_tile = tl.program_id(1)
+        g_base = g_tile * GROUPS_PER_CTA
+        g_offs = g_base + tl.arange(0, GROUPS_PER_CTA)
+        c_offs = tl.arange(0, 32)
+        cols = g_offs[:, None] * 32 + c_offs[None, :]
+        vals = tl.load(
+            x_ptr + row.to(tl.int64) * stride_xm + cols.to(tl.int64)
+        ).to(tl.float32)
+        max_abs = tl.max(tl.abs(vals), axis=1)
+        scale = tl.maximum(max_abs / 127.0, 1e-7)
+        inv_scale = 1.0 / scale
+        q = tl.extra.cuda.libdevice.rint(vals * inv_scale[:, None])
+        q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8).to(tl.uint8, bitcast=True)
+        row_p = packed_ptr + row.to(tl.int64) * stride_pm
+        tl.store(row_p + cols.to(tl.int64), q)
+        scale_ptr = (row_p + H).to(tl.pointer_type(tl.float16))
+        tl.store(scale_ptr + g_offs.to(tl.int64), scale.to(tl.float16))
+        if g_tile == 0:
+            meta_base = H + (H // 32) * 2
+            k_offs = tl.arange(0, 8)
+            k_mask = k_offs < TOPK
+            tw_vals = tl.load(
+                tw_ptr + row.to(tl.int64) * stride_twm + k_offs.to(tl.int64),
+                mask=k_mask,
+                other=0.0,
+            )
+            tid_vals = tl.load(
+                tid_ptr + row.to(tl.int64) * stride_tidm + k_offs.to(tl.int64),
+                mask=k_mask,
+                other=0,
+            )
+            tw_dst = (row_p + meta_base).to(tl.pointer_type(tl.float32))
+            tid_dst = (row_p + meta_base + 32).to(tl.pointer_type(tl.int32))
+            tl.store(tw_dst + k_offs.to(tl.int64), tw_vals)
+            tl.store(tid_dst + k_offs.to(tl.int64), tid_vals)
+
+    @triton.jit
+    def _ep_dequant_int8_blk32_meta_kernel(
+        packed_ptr,
+        out_ptr,
+        tw_out_ptr,
+        tid_out_ptr,
+        stride_pm,
+        stride_om,
+        stride_twm,
+        stride_tidm,
+        H: tl.constexpr,
+        TOPK: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        g_tile = tl.program_id(1)
+        g_base = g_tile * GROUPS_PER_CTA
+        g_offs = g_base + tl.arange(0, GROUPS_PER_CTA)
+        c_offs = tl.arange(0, 32)
+        cols = g_offs[:, None] * 32 + c_offs[None, :]
+        row_p = packed_ptr + row.to(tl.int64) * stride_pm
+        q = tl.load(row_p + cols.to(tl.int64)).to(tl.int8, bitcast=True).to(tl.float32)
+        scale_ptr = (row_p + H).to(tl.pointer_type(tl.float16))
+        scale = tl.load(scale_ptr + g_offs.to(tl.int64)).to(tl.float32)
+        vals = (q * scale[:, None]).to(tl.bfloat16)
+        tl.store(out_ptr + row.to(tl.int64) * stride_om + cols.to(tl.int64), vals)
+        if g_tile == 0:
+            meta_base = H + (H // 32) * 2
+            k_offs = tl.arange(0, 8)
+            k_mask = k_offs < TOPK
+            tw_src = (row_p + meta_base).to(tl.pointer_type(tl.float32))
+            tid_src = (row_p + meta_base + 32).to(tl.pointer_type(tl.int32))
+            tw_vals = tl.load(tw_src + k_offs.to(tl.int64), mask=k_mask, other=0.0)
+            tid_vals = tl.load(tid_src + k_offs.to(tl.int64), mask=k_mask, other=0)
+            tl.store(
+                tw_out_ptr + row.to(tl.int64) * stride_twm + k_offs.to(tl.int64),
+                tw_vals,
+                mask=k_mask,
+            )
+            tl.store(
+                tid_out_ptr + row.to(tl.int64) * stride_tidm + k_offs.to(tl.int64),
+                tid_vals,
+                mask=k_mask,
+            )
+
+    _HAS_TRITON_EP_INT8 = True
+except Exception:
+    _HAS_TRITON_EP_INT8 = False
+
+
+_CUDA_EP_INT8_EXT = None
+_CUDA_EP_INT8_CHECKED = False
+
+
+def _get_cuda_ep_int8_ext():
+    global _CUDA_EP_INT8_EXT, _CUDA_EP_INT8_CHECKED
+    if _CUDA_EP_INT8_CHECKED:
+        return _CUDA_EP_INT8_EXT
+    _CUDA_EP_INT8_CHECKED = True
+    try:
+        import vllm._dsv41_pcie_dma_C as ext  # type: ignore[import-not-found]
+        if hasattr(ext, "ep_quant_bf16_to_int8_blk32_meta"):
+            _CUDA_EP_INT8_EXT = ext
+    except Exception:
+        _CUDA_EP_INT8_EXT = None
+    return _CUDA_EP_INT8_EXT
+
+
+def _ep_quant_bf16_to_int8_blk32_with_meta(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    m, h = x.shape
+    topk = topk_weights.shape[1]
+    num_groups = h // 32
+    packed_cols = h + num_groups * 2 + 64
+    packed = torch.empty((m, packed_cols), dtype=torch.uint8, device=x.device)
+    if m == 0:
+        return packed
+    tid_i32 = (
+        topk_ids.contiguous()
+        if topk_ids.dtype == torch.int32
+        else topk_ids.to(torch.int32).contiguous()
+    )
+    tw_f32 = topk_weights.contiguous()
+    ext = _get_cuda_ep_int8_ext()
+    if (
+        ext is not None
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and (x.stride(0) % 8) == 0
+        and (packed_cols % 8) == 0
+        and topk <= 8
+    ):
+        s = torch.cuda.current_stream(x.device)
+        ext.ep_quant_bf16_to_int8_blk32_meta(
+            x, tw_f32, tid_i32, packed, int(s.cuda_stream)
+        )
+        return packed
+    groups_per_cta = 8 if num_groups % 8 == 0 else (4 if num_groups % 4 == 0 else 1)
+    grid = (m, num_groups // groups_per_cta)
+    _ep_quant_bf16_to_int8_blk32_meta_kernel[grid](
+        x,
+        tw_f32,
+        tid_i32,
+        packed,
+        x.stride(0),
+        tw_f32.stride(0),
+        tid_i32.stride(0),
+        packed.stride(0),
+        H=h,
+        TOPK=topk,
+        GROUPS_PER_CTA=groups_per_cta,
+        num_warps=4,
+    )
+    return packed
+
+
+def _ep_dequant_int8_blk32_with_meta(
+    packed: torch.Tensor,
+    h: int,
+    topk: int,
+    orig_id_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m = packed.shape[0]
+    out_hs = torch.empty((m, h), dtype=torch.bfloat16, device=packed.device)
+    out_tw = torch.empty((m, topk), dtype=torch.float32, device=packed.device)
+    out_tid = torch.empty((m, topk), dtype=torch.int32, device=packed.device)
+    if m == 0:
+        return (
+            out_hs,
+            out_tw,
+            out_tid if orig_id_dtype == torch.int32 else out_tid.to(orig_id_dtype),
+        )
+    ext = _get_cuda_ep_int8_ext()
+    if ext is not None and packed.is_contiguous() and (h % 32) == 0 and topk <= 8:
+        s = torch.cuda.current_stream(packed.device)
+        ext.ep_dequant_int8_blk32_meta(
+            packed, out_hs, out_tw, out_tid, int(s.cuda_stream)
+        )
+        if m <= 576:
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                _set_last_ep_topk_ids,
+            )
+
+            _set_last_ep_topk_ids(out_tid)
+        if orig_id_dtype != torch.int32:
+            out_tid = out_tid.to(orig_id_dtype)
+        return out_hs, out_tw, out_tid
+    num_groups = h // 32
+    groups_per_cta = 8 if num_groups % 8 == 0 else (4 if num_groups % 4 == 0 else 1)
+    grid = (m, num_groups // groups_per_cta)
+    _ep_dequant_int8_blk32_meta_kernel[grid](
+        packed,
+        out_hs,
+        out_tw,
+        out_tid,
+        packed.stride(0),
+        out_hs.stride(0),
+        out_tw.stride(0),
+        out_tid.stride(0),
+        H=h,
+        TOPK=topk,
+        GROUPS_PER_CTA=groups_per_cta,
+        num_warps=4,
+    )
+    if orig_id_dtype != torch.int32:
+        out_tid = out_tid.to(orig_id_dtype)
+    return out_hs, out_tw, out_tid
+
+
+def _ep_quant_bf16_to_int8_blk32(x: torch.Tensor) -> torch.Tensor:
+    m, h = x.shape
+    num_groups = h // 32
+    packed_cols = h + num_groups * 2
+    packed = torch.empty((m, packed_cols), dtype=torch.uint8, device=x.device)
+    if m == 0:
+        return packed
+    groups_per_cta = 8 if num_groups % 8 == 0 else (4 if num_groups % 4 == 0 else 1)
+    grid = (m, num_groups // groups_per_cta)
+    _ep_quant_bf16_to_int8_blk32_kernel[grid](
+        x,
+        packed,
+        x.stride(0),
+        packed.stride(0),
+        H=h,
+        GROUPS_PER_CTA=groups_per_cta,
+        num_warps=4,
+    )
+    return packed
+
+
+def _ep_dequant_int8_blk32_to_bf16(packed: torch.Tensor, h: int) -> torch.Tensor:
+    m = packed.shape[0]
+    out = torch.empty((m, h), dtype=torch.bfloat16, device=packed.device)
+    if m == 0:
+        return out
+    num_groups = h // 32
+    groups_per_cta = 8 if num_groups % 8 == 0 else (4 if num_groups % 4 == 0 else 1)
+    grid = (m, num_groups // groups_per_cta)
+    _ep_dequant_int8_blk32_to_bf16_kernel[grid](
+        packed,
+        out,
+        packed.stride(0),
+        out.stride(0),
+        H=h,
+        GROUPS_PER_CTA=groups_per_cta,
+        num_warps=4,
+    )
+    return out
+
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
@@ -115,6 +432,224 @@ class AgRsAll2AllManager(All2AllManagerBase):
             return (gathered_tensors[0], gathered_tensors[1], gathered_tensors[2:])
         return gathered_tensors[0], gathered_tensors[1]
 
+    def try_start_async_hs_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        is_sequence_parallel: bool = False,
+    ) -> tuple[torch.Tensor, torch.cuda.Event] | None:
+        """Wave 44: Launch EP_AG(hidden_states_int8) on ep_comm_stream BEFORE Router runs,
+        hiding 100% of Router latency (-0.74 to -1.52 ms/step) behind PCIe EP AllGather!"""
+        if (
+            not is_sequence_parallel
+            or os.environ.get("VLLM_DSV41_EP_OVERLAP_ROUTER", "0") != "1"
+            or os.environ.get("VLLM_DSV41_EP_DISPATCH_INT8", "0") != "1"
+            or hidden_states.dim() != 2
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_cuda
+            or (hidden_states.shape[1] % 32) != 0
+        ):
+            return None
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            can_ep_overlap_router,
+            get_ep_comm_stream,
+            try_ep_all_gather_int8_fused_hs_only,
+            try_ep_all_gather_int8_meta,
+        )
+
+        s_rows, orig_h = hidden_states.shape
+        if not can_ep_overlap_router(s_rows):
+            return None
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        sizes = self._get_sizes(s_rows, dist_group)
+        if not all(s == sizes[0] for s in sizes):
+            return None
+        total_tokens = sum(sizes)
+        if total_tokens < int(
+            os.environ.get("VLLM_DSV41_EP_DISPATCH_INT8_MIN_TOKENS", "48")
+        ):
+            return None
+        dev = hidden_states.device
+        main_s = torch.cuda.current_stream(dev)
+        comm_s = get_ep_comm_stream(dev)
+        hs_c = hidden_states.contiguous()
+        ev_ready = torch.cuda.Event()
+        ev_ready.record(main_s)
+        with torch.cuda.stream(comm_s):
+            comm_s.wait_event(ev_ready)
+            # Verified on 6 GPUs (verify_w52_all): 3-kernel (ep_quant + ThreePairAG + ep_dequant)
+            # beats 1-kernel fused inline quant/dequant by -0.16/-0.23/-0.69/-1.17ms @ S=16/32/64/96
+            # because ThreePairAG keeps pure vectorized P2P pipelining at max PCIe rate.
+            ext = _get_cuda_ep_int8_ext()
+            if ext is None:
+                ev_abort = torch.cuda.Event()
+                ev_abort.record(comm_s)
+                main_s.wait_event(ev_abort)
+                return None
+            num_groups = orig_h // 32
+            packed_cols = orig_h + num_groups * 2 + 64
+            packed_send = torch.empty((s_rows, packed_cols), dtype=torch.uint8, device=dev)
+            dummy_tw = torch.empty((s_rows, 1), dtype=torch.float32, device=dev)
+            dummy_tid = torch.empty((s_rows, 1), dtype=torch.int32, device=dev)
+            ext.ep_quant_bf16_to_int8_blk32_meta(
+                hs_c, dummy_tw, dummy_tid, packed_send, int(comm_s.cuda_stream)
+            )
+            gathered_packed = try_ep_all_gather_int8_meta(
+                packed_send, clear_topk_cache=False
+            )
+            if gathered_packed is None:
+                ev_abort = torch.cuda.Event()
+                ev_abort.record(comm_s)
+                main_s.wait_event(ev_abort)
+                return None
+            out_m = gathered_packed.shape[0]
+            out_hs = torch.empty((out_m, orig_h), dtype=torch.bfloat16, device=dev)
+            dummy_tw_out = torch.empty((out_m, 1), dtype=torch.float32, device=dev)
+            dummy_tid_out = torch.empty((out_m, 1), dtype=torch.int32, device=dev)
+            ext.ep_dequant_int8_blk32_meta(
+                gathered_packed, out_hs, dummy_tw_out, dummy_tid_out, int(comm_s.cuda_stream)
+            )
+            ev_done = torch.cuda.Event()
+            ev_done.record(comm_s)
+        if not torch.cuda.is_current_stream_capturing():
+            hs_c.record_stream(comm_s)
+            out_hs.record_stream(main_s)
+        return out_hs, ev_done
+
+    def set_pending_async_hs_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        async_handle: tuple[torch.Tensor, torch.cuda.Event],
+    ) -> None:
+        dev = hidden_states.device
+        key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
+        pending = getattr(self, "_pending_async_hs", None)
+        if pending is None:
+            pending = {}
+            self._pending_async_hs = pending
+        pending[key] = (hidden_states.data_ptr(), hidden_states.shape, async_handle, None)
+
+    def try_enqueue_async_meta_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> bool:
+        """Wave 52B: Queue 1-kernel DirectAllGatherMeta on comm_s right after
+        ThreePairInt8AllGatherHs (waiting on ev_router) so AG_meta runs 100% in
+        parallel with SharedExperts on main_s (ZERO exposed EP_AG on S=16..48!)."""
+        pending = getattr(self, "_pending_async_hs", None)
+        if not pending:
+            return False
+        dev = hidden_states.device
+        main_s = torch.cuda.current_stream(dev)
+        key = (dev.index, main_s.cuda_stream)
+        entry = pending.get(key)
+        if entry is None:
+            return False
+        ptr, shape, async_handle, existing_meta = entry
+        if (
+            existing_meta is not None
+            or ptr != hidden_states.data_ptr()
+            or shape != hidden_states.shape
+        ):
+            return False
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            get_ep_comm_stream,
+            try_ep_all_gather_meta,
+        )
+
+        out_hs, _ = async_handle
+        comm_s = get_ep_comm_stream(dev)
+        tw_c = topk_weights.contiguous()
+        tid_c = topk_ids.contiguous()
+        ev_router = torch.cuda.Event()
+        ev_router.record(main_s)
+        with torch.cuda.stream(comm_s):
+            comm_s.wait_event(ev_router)
+            meta = try_ep_all_gather_meta(tw_c, tid_c)
+            if meta is None:
+                return False
+            out_tw, out_tid = meta
+            ev_meta_done = torch.cuda.Event()
+            ev_meta_done.record(comm_s)
+        if not torch.cuda.is_current_stream_capturing():
+            tw_c.record_stream(comm_s)
+            tid_c.record_stream(comm_s)
+            out_tw.record_stream(main_s)
+            out_tid.record_stream(main_s)
+        pending[key] = (
+            ptr,
+            shape,
+            (out_hs, ev_meta_done),
+            (out_tw, out_tid),
+        )
+        return True
+
+    def clear_pending_async_hs_dispatch(self, dev: torch.device) -> None:
+        pending = getattr(self, "_pending_async_hs", None)
+        if not pending:
+            return
+        key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
+        entry = pending.pop(key, None)
+        if entry is not None:
+            # Ensure forked comm_s is always rejoined to main_s (CUDA-graph safety).
+            _, _, (_, ev_done), _ = entry
+            torch.cuda.current_stream(dev).wait_event(ev_done)
+
+    def try_finish_pending_async_hs_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        pending = getattr(self, "_pending_async_hs", None)
+        if not pending:
+            return None
+        dev = hidden_states.device
+        key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
+        entry = pending.pop(key, None)
+        if entry is None:
+            return None
+        ptr, shape, async_handle, pre_meta = entry
+        if ptr != hidden_states.data_ptr() or shape != hidden_states.shape:
+            _, ev_done = async_handle
+            torch.cuda.current_stream(dev).wait_event(ev_done)
+            return None
+        if pre_meta is not None:
+            out_hs, ev_meta_done = async_handle
+            out_tw, out_tid = pre_meta
+            torch.cuda.current_stream(dev).wait_event(ev_meta_done)
+            if out_tid.shape[0] <= 576:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    _set_last_ep_topk_ids,
+                )
+
+                _set_last_ep_topk_ids(
+                    out_tid if out_tid.dtype == torch.int32 else out_tid.to(torch.int32)
+                )
+            return out_hs, out_tw, out_tid
+        return self.finish_async_hs_dispatch(async_handle, topk_weights, topk_ids)
+
+    def finish_async_hs_dispatch(
+        self,
+        async_handle: tuple[torch.Tensor, torch.cuda.Event],
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            try_ep_all_gather_meta,
+        )
+
+        out_hs, ev_done = async_handle
+        torch.cuda.current_stream(out_hs.device).wait_event(ev_done)
+        meta = try_ep_all_gather_meta(
+            topk_weights.contiguous(), topk_ids.contiguous()
+        )
+        if meta is None:
+            return None
+        out_tw, out_tid = meta
+        return out_hs, out_tw, out_tid
+
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -127,21 +662,140 @@ class AgRsAll2AllManager(All2AllManagerBase):
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
         """Gather hidden_states and router_logits from all dp ranks."""
+        if extra_tensors is None and is_sequence_parallel:
+            fast_async = self.try_finish_pending_async_hs_dispatch(
+                hidden_states, topk_weights, topk_ids
+            )
+            if fast_async is not None:
+                return fast_async
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(hidden_states.shape[0], dist_group)
         assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
 
-        tensors_to_gather = [hidden_states, topk_weights, topk_ids]
+        is_uniform = all(s == sizes[0] for s in sizes)
+        max_s = max(sizes)
+        # Pad uneven prefill/replay shards to uniform max_s so dispatch/combine
+        # use uniform AllGather / ReduceScatter (or Lamport) instead of slow
+        # serialized ncclBroadcast / ncclReduce. Padded rows get topk_ids=-1 so
+        # routed MoE performs zero extra compute on them.
+        pad_uniform = (
+            not is_uniform
+            and is_sequence_parallel
+            and extra_tensors is None
+            and max_s >= 2
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and os.environ.get("VLLM_DSV41_EP_PAD_UNIFORM", "1") == "1"
+        )
+        if pad_uniform:
+            local_s = hidden_states.shape[0]
+            if local_s < max_s:
+                pad_n = max_s - local_s
+                hidden_states = torch.nn.functional.pad(
+                    hidden_states, (0, 0, 0, pad_n), value=0
+                )
+                topk_weights = torch.nn.functional.pad(
+                    topk_weights, (0, 0, 0, pad_n), value=0
+                )
+                topk_ids = torch.nn.functional.pad(
+                    topk_ids, (0, 0, 0, pad_n), value=-1
+                )
+            comm_sizes = [max_s] * dist_group.world_size
+        else:
+            comm_sizes = sizes
+
+        total_tokens = sum(comm_sizes)
+        use_int8 = (
+            _HAS_TRITON_EP_INT8
+            and os.environ.get("VLLM_DSV41_EP_DISPATCH_INT8", "0") == "1"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 2
+            and hidden_states.shape[1] % 32 == 0
+            and total_tokens
+            >= int(os.environ.get("VLLM_DSV41_EP_DISPATCH_INT8_MIN_TOKENS", "48"))
+        )
+        orig_h = hidden_states.shape[1]
+        can_fuse_meta = (
+            extra_tensors is None
+            and topk_weights.dim() == 2
+            and topk_ids.dim() == 2
+            and topk_weights.dtype == torch.float32
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and topk_weights.shape[1] <= 8
+        )
+
+        # Fast path 1: Fused single-RTT INT8+Meta (S >= 8 -> Lamport or single-tensor NCCL).
+        if use_int8 and can_fuse_meta:
+            if is_sequence_parallel and (is_uniform or pad_uniform):
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    try_ep_all_gather_int8_fused_with_meta,
+                )
+
+                fast_i8 = try_ep_all_gather_int8_fused_with_meta(
+                    hidden_states, topk_weights, topk_ids
+                )
+                if fast_i8 is not None:
+                    return fast_i8
+            orig_id_dtype = topk_ids.dtype
+            topk = topk_weights.shape[1]
+            packed_send = _ep_quant_bf16_to_int8_blk32_with_meta(
+                hidden_states.contiguous(), topk_weights, topk_ids
+            )
+            gathered_packed = None
+            if is_sequence_parallel and (is_uniform or pad_uniform):
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    try_ep_all_gather_int8_meta,
+                )
+
+                gathered_packed = try_ep_all_gather_int8_meta(packed_send)
+            if gathered_packed is None:
+                gathered_packed = dist_group.all_gatherv(
+                    packed_send,
+                    dim=0,
+                    sizes=comm_sizes,
+                )
+            return _ep_dequant_int8_blk32_with_meta(
+                gathered_packed, orig_h, topk, orig_id_dtype
+            )
+
+        # Fast path 2: Fused single-RTT BF16+Meta Lamport (small batches S < 8).
+        if (
+            not use_int8
+            and can_fuse_meta
+            and is_sequence_parallel
+            and (is_uniform or pad_uniform)
+        ):
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                try_ep_all_gather_bf16_with_meta,
+            )
+
+            fast_all = try_ep_all_gather_bf16_with_meta(
+                hidden_states, topk_weights, topk_ids
+            )
+            if fast_all is not None:
+                return fast_all
+
+        hs_to_send = (
+            _ep_quant_bf16_to_int8_blk32(hidden_states.contiguous())
+            if use_int8
+            else hidden_states
+        )
+        tensors_to_gather = [hs_to_send, topk_weights, topk_ids]
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
         gathered_tensors = dist_group.all_gatherv(
             tensors_to_gather,
             dim=0,
-            sizes=sizes,
+            sizes=comm_sizes,
         )
 
-        hidden_states = gathered_tensors[0]
+        hidden_states = (
+            _ep_dequant_int8_blk32_to_bf16(gathered_tensors[0], orig_h)
+            if use_int8
+            else gathered_tensors[0]
+        )
         topk_weights = gathered_tensors[1]
         topk_ids = gathered_tensors[2]
 
@@ -155,10 +809,33 @@ class AgRsAll2AllManager(All2AllManagerBase):
     ) -> torch.Tensor:
         """Reduce-scatter hidden_states across all dp ranks."""
         dist_group = self._get_comm_group(is_sequence_parallel)
+        world = dist_group.world_size
         sizes = self._get_sizes(
-            hidden_states.shape[0] // dist_group.world_size,
+            hidden_states.shape[0] // world,
             dist_group,
         )
+        is_uniform = all(s == sizes[0] for s in sizes)
+        max_s = max(sizes)
+        padded_uniform = (
+            not is_uniform
+            and is_sequence_parallel
+            and hidden_states.shape[0] == world * max_s
+        )
+        if is_sequence_parallel and (is_uniform or padded_uniform):
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                try_ep_reduce_scatter,
+            )
+
+            fast = try_ep_reduce_scatter(hidden_states)
+            if fast is not None:
+                if padded_uniform:
+                    return fast[: sizes[dist_group.rank_in_group]].contiguous()
+                return fast
+            if padded_uniform:
+                out = dist_group.reduce_scatterv(
+                    hidden_states, dim=0, sizes=[max_s] * world
+                )
+                return out[: sizes[dist_group.rank_in_group]].contiguous()
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -187,10 +864,37 @@ class AgRsAll2AllManager(All2AllManagerBase):
         is_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         dist_group = self._get_comm_group(is_sequence_parallel)
+        world = dist_group.world_size
         sizes = self._get_sizes(
-            hidden_states.shape[0] // dist_group.world_size,
+            hidden_states.shape[0] // world,
             dist_group,
         )
+        is_uniform = all(s == sizes[0] for s in sizes)
+        max_s = max(sizes)
+        padded_uniform = (
+            not is_uniform
+            and is_sequence_parallel
+            and hidden_states.shape[0] == world * max_s
+        )
+        if is_sequence_parallel and (is_uniform or padded_uniform):
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                try_ep_reduce_scatter,
+                try_ep_reduce_scatter_into,
+            )
+
+            if is_uniform and try_ep_reduce_scatter_into(hidden_states, output):
+                return output
+            if padded_uniform:
+                local_s = sizes[dist_group.rank_in_group]
+                fast = try_ep_reduce_scatter(hidden_states)
+                if fast is not None:
+                    output.copy_(fast[:local_s])
+                    return output
+                tmp = dist_group.reduce_scatterv(
+                    hidden_states, dim=0, sizes=[max_s] * world
+                )
+                output.copy_(tmp[:local_s])
+                return output
         return dist_group.reduce_scatterv_into_output(
             hidden_states,
             output,

@@ -255,6 +255,89 @@ PROFILES["tp2_prefill"] = {
     "VLLM_DSV41_PREFILL_2MB_MOE": "0",
 }
 
+# Multi-DP EP6/EP8 SM80 profile (e.g. 6x 80G TP=2 x DP=3 x EP=6):
+# Backbone runs EP across all GPUs (NI=2304, SP=True) while DSpark stays on
+# local PIX TP=2 (EP=1, NI=1152, 1-hop Lamport + Markov symm_mem), and >=6 GPUs
+# keeps vision tower + embed_tokens resident in GPU HBM.
+PROFILES["tp2_dp3_ep6"] = {
+    **PROFILES["tp_auto_verification"],
+    "VLLM_DSV41_DSPARK_DISABLE_EP": "1",
+    "VLLM_DSV41_OFFLOAD_VISION_EMBED": "0",
+    "VLLM_DSV41_EP_LOCAL_ROUTE": "1",
+    "VLLM_DSV41_EP_DISPATCH_INT8": "1",
+    "VLLM_DSV41_EP_DISPATCH_INT8_MIN_TOKENS": "24",
+    "VLLM_DSV41_EP_COMBINE_INT8": "1",
+    "VLLM_DSV41_EP_COMBINE_INT8_MIN_ROWS": "4",
+    "VLLM_DSV41_LAMPORT_EP_RING_MIN_ROWS": "96",
+    "VLLM_DSV41_EP_TWOTIER_AG_MIN_ROWS": "16",
+    "VLLM_DSV41_EP_TWOTIER_RS_MIN_ROWS": "32",
+    "VLLM_DSV41_EP_TWOTIER_AG_MAX_CTAS": "8",
+    "VLLM_DSV41_EP_TWOTIER_RS_MAX_CTAS": "16",
+    "VLLM_DSV41_EP_THREE_PAIR": "1",
+    "VLLM_DSV41_EP_DIRECT_AG_MAX_CTAS": "30",
+    "VLLM_DSV41_EP_DIRECT_RS_MAX_CTAS": "24",
+    "VLLM_DSV41_EP_RING_CG_MIN_ROWS": "128",
+    "VLLM_DSV41_DECODE_ROW_SHARD_ATTN_MIN_TOKENS": "256",
+    "VLLM_DSV41_SKIP_EMPTY_REPLAY": "1",
+    "VLLM_DSV41_TP_SP_INT8": "1",
+    "VLLM_DSV41_TP_SP_INT8_MIN_ROWS": "8",
+    "VLLM_DSV41_TP_SP_INT8_MAX_CTAS": "16",
+    "VLLM_DSV41_PRE_AG_QKV_A": "0",
+    "VLLM_DSV41_EP_OVERLAP_ROUTER": "1",
+    "VLLM_DSV41_EP_OVERLAP_ROUTER_MIN_ROWS": "16",
+    "VLLM_DSV41_TP2_AR_INT8": "1",
+    "VLLM_DSV41_TP2_AR_INT8_MIN_ROWS": "64",
+    "VLLM_DSV41_AMPERE_AR_MAX_ROWS": "384",
+    "VLLM_DSV41_EP_DMA_RS_INT8": "1",
+    "VLLM_DSV41_EP_DMA_BIDIR": "0",
+    "VLLM_DSV41_EP_2MB_OVERLAP": "1",
+    "VLLM_DSV41_EP_PREFILL_NUM_MBS": "2",
+    "VLLM_DSV41_EP_PREFILL_ASYM3": "1",
+    "VLLM_DSV41_EP_2MB_OVERLAP_MIN_ROWS": "1024",
+    "VLLM_DSV41_EP_PAD_UNIFORM": "1",
+    "VLLM_DSV41_AMPERE_AG_MAX_BYTES": "2097152",
+    "VLLM_DSV41_LAMPORT_SP": "1",
+    "VLLM_DSV41_LAMPORT_EP": "1",
+    "VLLM_DSV41_COST_MS_FUSED": "dp3_ep6",
+    "VLLM_DSV41_ALLOW_K0": "1",
+    "VLLM_DSV41_ONLINE_COST_MODEL": "0",
+    "VLLM_DSV41_MARKOV_SYMM_MEM": "1",
+    "VLLM_DSV41_IN_GRAPH_TEXT_EMBED": "1",
+    "VLLM_DSV41_MOE_PREFILL_CHUNK_TOKENS": "0",
+    "VLLM_DSV41_MOE_PREFILL_SPLIT": "1",
+    "VLLM_DSV41_COHORT_UNIFORM_K": "1",
+    "VLLM_DSV41_MIXED_SPEC_FULL_GRAPH": "1",
+    "VLLM_DSV41_MIXED_SPEC_TOKENS": "2,4,6,8,12,16,18,20,24,32,36,40,48,64,72,80,96,128,144,160,192,256,320,384",
+    "VLLM_DSV41_DECODE_REQ_SIZES": "1,2,4,6,8,12,16,24,32,64",
+    "VLLM_DSV41_SUBWIDTH_GRAPHS": "1,2,4,6,8,12,16,24,32,64:2-5",
+    "VLLM_DSV41_METADATA_SUBWIDTH_RANGES": "0",
+    "VLLM_DSV41_METADATA_FORK_STREAMS": "0",
+    "VLLM_DSV41_SHARE_CAPTURE_STREAM": "1",
+    "VLLM_DSV41_TP_LOCAL_GREEDY": "1",
+    "VLLM_DSV41_DENSE_SPLITK_M8": "1",
+    "VLLM_DSV41_DENSE_KSPLIT_NOBAR": "1",
+    "VLLM_DSV4_MXFP4_DQ": "3",
+    "VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS": "576",
+    "VLLM_DSV4_MXFP4_HYBRID_MARLIN": "1",
+    "VLLM_DSV4_MXFP4_HYBRID_MIN_TOKENS": "192",
+    "VLLM_DSV4_MXFP4_HYBRID_THRESH": "16",
+    "VLLM_DSV4_MXFP4_HYBRID_BIG_BS": "48",
+    "VLLM_DSV4_MXFP4_HYBRID_SM_BS": "16",
+    "VLLM_DSV4_MXFP4_BM16_MIN_TOKENS": "128",
+    "VLLM_DSV4_MXFP4_W2_SPLITK_MAX_TOKENS": "32",
+    "VLLM_DSV41_EP_FUSED_INT8_AG": "0",
+    "VLLM_DSV41_FUSED_SHARED_ADD": "1",
+    "VLLM_DSV41_FUSED_W2_AR": "0",
+    "VLLM_DSPARK_DRAFT_HEAD_FP8": "1",
+    "VLLM_DSV41_PREFILL_DMA_RING": "1",
+    "VLLM_DSV41_EP_PREFILL_DMA_RING": "1",
+    "VLLM_DSV41_PREFILL_ROW_SHARD": "0",
+    "VLLM_DSV41_PREFILL_ROW_SHARD_ATTN": "1",
+    "VLLM_DSV41_PREFILL_2MB_MOE": "0",
+    "VLLM_DSV41_DP_LONG_PREFILL_COALESCE_MS": "35",
+    "VLLM_DSV41_ENGRAM_CPU_THREADS": "4",
+}
+
 
 # Below this many weight-sharding GPUs (tp * pp * (dp if ep else 1)), offload
 # the vision tower and embed_tokens to CPU/UVA to preserve GPU KV headroom.
@@ -389,6 +472,8 @@ def resolve_auto_profile(argv: list[str] | None = None) -> str | None:
         return "tp4_fused"
     if tp == 4 and ep and dp == 1:
         return "tep4_fused"
+    if tp == 2 and dp >= 2 and ep:
+        return "tp2_dp3_ep6"
     if (
         tp == 2
         and not ep
@@ -566,6 +651,7 @@ def apply() -> None:
     pcie_opt = os.environ.get("VLLM_DSV41_AMPERE_PCIE_COLLECTIVES", "0").strip().lower()
     if (
         pcie_opt in ("1", "force")
+        and name != "tp2_dp3_ep6"
         and "NCCL_PROTO" not in os.environ
         and not _has_active_nvlink_nvml()
         and (pcie_opt == "force" or pcie_switch_connected_nvml()[0])

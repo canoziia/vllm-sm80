@@ -54,16 +54,64 @@ COST_MS_TP4 = {
     32: (26.5000, 35.0000, 42.2000, 48.4000, 51.8000),
 }
 
+# 6x 80G SM80 TP=2 x DP=3 x EP=6 (per-DP concurrency c=1..64 -> total 3..192).
+# Calibrated to exact measured 180W step curves across c=1..64/DP so OnlineCostModel
+# keeps _live_scale ~ 1.0 without high-c contamination of c=1 trimming.
+COST_MS_DP3_EP6 = {
+    1: (10.0, 10.65, 11.05, 11.55, 12.05),
+    2: (12.0, 12.8, 13.6, 14.4, 15.1),
+    4: (14.5, 16.5, 18.4, 20.1, 21.8),
+    6: (17.5, 20.6, 23.5, 26.2, 28.8),
+    8: (20.5, 24.5, 28.0, 31.2, 34.0),
+    16: (27.0, 34.0, 40.0, 45.0, 49.5),
+    32: (42.0, 54.0, 64.0, 72.5, 80.0),
+    64: (62.0, 80.0, 96.0, 110.0, 121.0),
+}
+
+# Measured K=0 (DSpark dynamically bypassed, 1 token/req) step curve for DP3/EP6.
+# Calibrated to exact Post-BIOS 180W measured K=0 wall times (c=16/DP -> 22.5ms
+# so c=48 stays on K=1..2; c=64/DP -> 39.0ms so low-acc c=192 switches to K=0).
+COST0_MS_DP3_EP6 = {
+    1: 10.2,
+    2: 11.0,
+    4: 13.5,
+    6: 16.5,
+    8: 18.5,
+    16: 22.5,
+    32: 29.5,
+    64: 36.0,
+}
+
 COST_MS = COST_MS_BASE
 
 
 def _active_cost_ms():
     mode = os.environ.get("VLLM_DSV41_COST_MS_FUSED", "0").strip().lower()
+    if mode in ("dp3_ep6", "3"):
+        return COST_MS_DP3_EP6
     if mode in ("tp4", "2"):
         return COST_MS_TP4
     if mode == "1":
         return COST_MS_FUSED
     return COST_MS
+
+
+def cost0(c):
+    """K=0 (no DSpark) step time in seconds when adaptive K=0 bypass is enabled."""
+    if os.environ.get("VLLM_DSV41_ALLOW_K0", "0") != "1":
+        return None
+    mode = os.environ.get("VLLM_DSV41_COST_MS_FUSED", "0").strip().lower()
+    if mode not in ("dp3_ep6", "3"):
+        return None
+    tbl = COST0_MS_DP3_EP6
+    cs = sorted(tbl)
+    if c <= cs[0]:
+        return tbl[cs[0]] / 1000.0
+    for lo, hi in zip(cs, cs[1:]):
+        if c <= hi:
+            w = (c - lo) / (hi - lo)
+            return (tbl[lo] * (1.0 - w) + tbl[hi] * w) / 1000.0
+    return tbl[cs[-1]] / 1000.0
 
 
 def costs(c):
@@ -90,6 +138,7 @@ _CG_CAPTURE_SIZES = (
     1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32,
     40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
     128, 136, 144, 152, 160, 168, 176, 184, 192,
+    224, 256, 288, 320, 352, 384,
 )
 
 
@@ -331,7 +380,7 @@ class OnlineCostModel:
             not math.isfinite(dt_ms)
             or batch_b < 1
             or batch_m < 2
-            or not 0.5 < dt_ms < 500.0
+            or not 0.5 < dt_ms < 1000.0
         ):
             return False
         key = (int(batch_b), int(batch_m))
@@ -346,7 +395,7 @@ class OnlineCostModel:
             self.huber_delta / rel_err if rel_err > self.huber_delta else 1.0
         )
         # Allow rapid cold-start scale adaptation on an unfamiliar host/power cap
-        if self.obs_count < 16 and 0.5 < dt_ms < 250.0:
+        if self.obs_count < 16 and 0.5 < dt_ms < 500.0:
             huber = 1.0
         self.obs_count += 1
         is_new = cell is None
@@ -446,6 +495,7 @@ class Policy:
         self.y2 = [0.0] * 5
         self.t2 = [0.0] * 5
         self.yt = [0.0] * 5
+        self.k0_steps = 0
 
     def observe(self, e):
         k = e["k"]
@@ -508,12 +558,37 @@ class Policy:
             C = cost_model.costs(context["concurrency"])
         else:
             C = costs(context["concurrency"])
-        i = self.k - 1
+        c0 = cost0(context["concurrency"])
+        score0 = (1.0 / c0) if c0 is not None else 0.0
         # Pure unbiased throughput estimator: shared survival-curve E[k]
         # divided by live OnlineCostModel latency C[k]. Eliminates the
         # single-sample arm-attribution bug where one unlucky a=0 step on a
         # newly tried width k crashed its per-arm y[k]/t[k] score by >50%.
         scores = [e / c for e, c in zip(E, C)]
+        if self.k == 0:
+            self.k0_steps += 1
+            best = 0
+            # Wake up to K=1 immediately if concurrency drops (making K>=1 faster
+            # than K=0) or on a DP-synchronized cohort probe (every 512 steps)
+            # to detect mid-stream regime shifts without staggering 3 DP ranks.
+            k0_coh = context.get("k0_cohort_steps")
+            probe_due = (
+                (k0_coh >= 1024)
+                if k0_coh is not None
+                else (self.k0_steps >= 1024)
+            )
+            if c0 is None or max(scores) > score0 * 1.03 or probe_due:
+                best = 1
+                self.k0_steps = 0
+            self.diagnostics = dict(
+                score=scores,
+                score0=score0,
+                ready=True,
+                trimmed=True,
+            )
+            return best
+        self.k0_steps = 0
+        i = self.k - 1
         se = [0.0] * 5
         hist = self.history[i]
         mass = sum(hist)
@@ -558,10 +633,23 @@ class Policy:
                         and scores[k - 1] > scores[best - 1]
                     ):
                         best = k
+            min_k0_risk = 1.0 if context["concurrency"] >= 32 else 2.0
+            if (
+                c0 is not None
+                and self.risk[0] >= min_k0_risk
+                and score0 > max(scores) * 1.03
+            ):
+                best = 0
+        min_k_env = os.environ.get("VLLM_DSV41_MIN_K", "")
+        if min_k_env:
+            mk = max(0, min(5, int(min_k_env)))
+            if best < mk:
+                best = mk
         if best < 5:
             self.trimmed = True
         self.diagnostics = dict(
             score=scores,
+            score0=score0,
             se=se,
             gate=gate,
             model_se=model_se,

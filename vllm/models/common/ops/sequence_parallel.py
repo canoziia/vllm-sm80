@@ -37,6 +37,13 @@ def is_sequence_parallel_active(
 
 
 def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+        try_tp_sp_all_gather,
+    )
+
+    fast = try_tp_sp_all_gather(x)
+    if fast is not None:
+        return fast
     output = _custom_collective("custom_all_gather", x)
     if output is not None:
         return output
@@ -85,6 +92,13 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+        try_tp_sp_reduce_scatter,
+    )
+
+    fast = try_tp_sp_reduce_scatter(x)
+    if fast is not None:
+        return fast
     output = _custom_collective("custom_reduce_scatter", x)
     if output is not None:
         return output

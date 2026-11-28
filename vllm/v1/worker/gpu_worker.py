@@ -1702,9 +1702,17 @@ class Worker(WorkerBase):
 
     @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self) -> None:
+        # Under adaptive verification, active DP ranks may trim K < max_K
+        # (num_tokens < decode_query_len). Using decode_query_len on idle DPs
+        # would force max(num_tokens_across_dp) back up to full-K padding!
+        adaptive_spec = (
+            self.vllm_config.speculative_config is not None
+            and self.vllm_config.speculative_config.enable_adaptive_verification
+        )
+        dummy_tokens = 1 if adaptive_spec else self.model_runner.decode_query_len
         self.model_runner._dummy_run(
-            self.model_runner.decode_query_len,
-            uniform_decode=True,
+            dummy_tokens,
+            uniform_decode=(dummy_tokens == self.model_runner.decode_query_len),
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
         )

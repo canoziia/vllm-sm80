@@ -638,9 +638,28 @@ class MoERunner(MoERunnerInterface):
         `hidden_states_scale` is set when `hidden_states` were quantized before
         the PCP all-gather.
         """
-        self._maybe_apply_shared_experts(
-            shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+        import os
+
+        defer_shared_for_ep_overlap = (
+            not shared_experts_overlapping
+            and self._shared_experts is not None
+            and not self.routed_experts.quant_method.is_monolithic
+            and self.moe_config.is_sequence_parallel
+            and hidden_states.shape[0] >= 512
+            and os.environ.get("VLLM_DSV41_EP_2MB_OVERLAP", "0") == "1"
+            and not torch.cuda.is_current_stream_capturing()
         )
+        if (
+            not defer_shared_for_ep_overlap
+            and not shared_experts_overlapping
+            and (
+                self._shared_experts is None
+                or self._shared_experts._output[self._shared_experts._output_idx] is None
+            )
+        ):
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+            )
 
         if (
             self.routed_experts.quant_method.is_monolithic
@@ -730,6 +749,14 @@ class MoERunner(MoERunnerInterface):
         if shared_experts_overlapping:
             assert self._shared_experts is not None
             self._shared_experts.wait()
+        elif (
+            defer_shared_for_ep_overlap
+            and self._shared_experts is not None
+            and self._shared_experts._output[self._shared_experts._output_idx] is None
+        ):
+            self._maybe_apply_shared_experts(
+                shared_experts_input, SharedExpertsOrder.NO_OVERLAP
+            )
 
         return (
             self._shared_experts.output if self._shared_experts is not None else None,
@@ -752,6 +779,7 @@ class MoERunner(MoERunnerInterface):
                 use_ep=self.moe_config.use_ep,
             )
             if ctx.dp_metadata
+            and (self.moe_config.dp_size > 1 or self.moe_config.is_sequence_parallel)
             else nullcontext()
         )
 
@@ -931,12 +959,54 @@ class MoERunner(MoERunnerInterface):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        input_ids: torch.Tensor | None = None,
+        async_ep_hs_handle: tuple[torch.Tensor, torch.cuda.Event] | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        torch.Tensor | None,
+    ]:
         # For naive dispatch/combine Dp/Ep, dispatch the hidden states and
-        # router logits to all experts.
+        # routing results to all experts.
         # NOTE: this will be removed once all kernels are migrated into the
         # MoEKernel framework.
         if self.do_naive_dispatch_combine:
+            import os
+
+            if (
+                not self.routed_experts.quant_method.is_monolithic
+                and self.moe_config.pcp_size <= 1
+                and os.environ.get("VLLM_DSV41_EP_LOCAL_ROUTE", "1") != "0"
+            ):
+                if isinstance(router_logits, tuple):
+                    topk_weights, topk_ids = router_logits
+                else:
+                    topk_weights, topk_ids = self.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                        input_ids=input_ids,
+                    )
+                if async_ep_hs_handle is not None:
+                    a2a = getattr(
+                        get_ep_group().device_communicator, "all2all_manager", None
+                    )
+                    if a2a is not None and hasattr(a2a, "finish_async_hs_dispatch"):
+                        fast = a2a.finish_async_hs_dispatch(
+                            async_ep_hs_handle, topk_weights, topk_ids
+                        )
+                        if fast is not None:
+                            hidden_states, topk_weights, topk_ids = fast
+                            return hidden_states, (topk_weights, topk_ids), None
+                result = get_ep_group().dispatch(
+                    hidden_states,
+                    topk_weights.contiguous(),
+                    topk_ids.contiguous(),
+                    self.moe_config.is_sequence_parallel,
+                )
+                assert len(result) == 3
+                hidden_states, topk_weights, topk_ids = result
+                return hidden_states, (topk_weights, topk_ids), None
             result = get_ep_group().dispatch_router_logits(
                 hidden_states,
                 router_logits,
@@ -978,10 +1048,34 @@ class MoERunner(MoERunnerInterface):
                     "Naive expert-parallel combine cannot consume a deferred "
                     "MoE output."
                 )
-            hidden_states = get_ep_group().combine(
-                hidden_states,
-                self.moe_config.is_sequence_parallel,
+            import os
+
+            fuse_ep_shared = (
+                shared_output is not None
+                and self.moe_config.is_sequence_parallel
+                and self.routed_scaling_factor == 1.0
+                and self.routed_output_transform is None
+                and os.environ.get("VLLM_DSV41_FUSED_SHARED_ADD", "0") == "1"
             )
+            if fuse_ep_shared:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    clear_pending_ep_combine_add,
+                    set_pending_ep_combine_add,
+                )
+
+                set_pending_ep_combine_add(shared_output)
+                try:
+                    hidden_states = get_ep_group().combine(
+                        hidden_states,
+                        self.moe_config.is_sequence_parallel,
+                    )
+                finally:
+                    clear_pending_ep_combine_add(shared_output.device)
+            else:
+                hidden_states = get_ep_group().combine(
+                    hidden_states,
+                    self.moe_config.is_sequence_parallel,
+                )
 
         if (
             self.moe_config.pcp_size > 1
@@ -1030,76 +1124,145 @@ class MoERunner(MoERunnerInterface):
         # shared_experts stream-K GEMMs so the router runs uncontended across
         # all SMs (~6 us instead of ~32 us) and shared_experts then overlaps
         # underneath routed w13 + w2.
-        pre_routed = None
-        if (
-            self.gate is not None
-            and not self._fse_fuse_gate
-            and not self.do_naive_dispatch_combine
-            and self.moe_config.pcp_size <= 1
-            and not self.routed_experts.quant_method.is_monolithic
-            and 0 < hidden_states.shape[0] <= 16
-        ):
-            from vllm.model_executor.layers.fused_moe import (
-                dsv4_mxfp4_decode as _dsv4_dec,
-            )
+        import os
 
-            pre_routed = _dsv4_dec.try_fused_gate_topk_align(
-                hidden_states,
-                self.gate,
-                self.router,
-                self.routed_experts,
-                self._quant_method.topk_indices_dtype,
-                input_ids,
-            )
-
-        # If using multi-stream overlap for shared experts, we must launch it
-        # before routed expert dispatch.
-        shared_experts_overlapping = False
-        if self._shared_experts is not None:
-            shared_experts_overlapping = self._shared_experts.maybe_forward_async(
-                shared_experts_input
-            )
-
-        # If the Runner holds the gate, apply it after the stream sync,
-        # so it can run overlapped with the
-        # NOTE: in future PR, MoE runner will always hold the gate.
-        if self.gate is not None and pre_routed is None and hidden_states.shape[0] > 16:
-            from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
-                fire_pending_mhc_coeff as _fire_mhc,
-            )
-            _fire_mhc(hidden_states.device)
-        if self.gate is not None:
-            if pre_routed is not None:
-                router_logits = pre_routed  # type: ignore[assignment]
-            elif self._fse_fuse_gate:
-                router_logits = dispatch_unquantized_gemm()(
-                    self, hidden_states, self._combined_gate_weight, None
-                )
-            else:
-                router_logits, _ = self.gate(hidden_states)
-
+        can_local_fuse_route = (
+            not self.do_naive_dispatch_combine
+            or os.environ.get("VLLM_DSV41_EP_LOCAL_ROUTE", "1") != "0"
+        )
+        # Wave 50 (Rock 50A): Kick off EP_AG(hidden_states_int8) on ep_comm_stream
+        # BEFORE SharedExperts & Router run (works for BOTH naive and ModularKernel
+        # MoEPrepareAndFinalizeNaiveDPEPModular!), overlapping 100% of SharedExperts
+        # AND Router with PCIe ThreePair EP AllGather!
+        # Run inside _sequence_parallel_context() so dp_metadata.local_sizes is set.
         with self._sequence_parallel_context():
-            # TODO(bnell): parts of the dispatch/combine steps will go away once
-            # #32567 lands and the remaining kernels are made MKs.  The PCP
-            # code will probably remain
-            hidden_states, router_logits, hidden_states_scale = self._maybe_dispatch(
-                hidden_states,
-                router_logits,
-            )
+            async_ep_hs_handle = None
+            async_ep_a2a = None
+            if (
+                (self.do_naive_dispatch_combine or self.moe_config.ep_size > 1)
+                and self.moe_config.is_sequence_parallel
+                and can_local_fuse_route
+                and self.moe_config.pcp_size <= 1
+                and not self.routed_experts.quant_method.is_monolithic
+                and os.environ.get("VLLM_DSV41_EP_OVERLAP_ROUTER", "0") == "1"
+            ):
+                a2a = getattr(get_ep_group().device_communicator, "all2all_manager", None)
+                if a2a is not None and hasattr(a2a, "try_start_async_hs_dispatch"):
+                    async_ep_hs_handle = a2a.try_start_async_hs_dispatch(
+                        hidden_states, self.moe_config.is_sequence_parallel
+                    )
+                    if async_ep_hs_handle is not None and not self.do_naive_dispatch_combine:
+                        a2a.set_pending_async_hs_dispatch(hidden_states, async_ep_hs_handle)
+                        async_ep_a2a = a2a
+                        async_ep_hs_handle = None
 
-            shared_output, hidden_states = self._apply_quant_method(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                shared_experts_input=shared_experts_input,
-                input_ids=input_ids,
-                shared_experts_overlapping=shared_experts_overlapping,
-                hidden_states_scale=hidden_states_scale,
-            )
+            try:
+                pre_routed = None
+                if (
+                    self.gate is not None
+                    and not self._fse_fuse_gate
+                    and can_local_fuse_route
+                    and self.moe_config.pcp_size <= 1
+                    and not self.routed_experts.quant_method.is_monolithic
+                    and 0 < hidden_states.shape[0] <= 48
+                ):
+                    from vllm.model_executor.layers.fused_moe import (
+                        dsv4_mxfp4_decode as _dsv4_dec,
+                    )
 
-            return self._maybe_combine(
-                shared_output,
-                hidden_states,
-            )
+                    is_ep_sp = (
+                        self.do_naive_dispatch_combine
+                        or self.moe_config.dp_size > 1
+                        or self.moe_config.is_sequence_parallel
+                    )
+                    pre_routed = _dsv4_dec.try_fused_gate_topk_align(
+                        hidden_states,
+                        self.gate,
+                        self.router,
+                        self.routed_experts,
+                        self._quant_method.topk_indices_dtype,
+                        input_ids,
+                        force_no_align=is_ep_sp,
+                        allow_eplb=True,
+                    )
+
+                # If using multi-stream overlap for shared experts, launch it before
+                # routed expert dispatch — EXCEPT when EP_OVERLAP_ROUTER is already
+                # running EP_AG(hs) on comm_s: 2-stream (comm_s || main_s[Router->SE])
+                # avoids 3-stream GEMM-vs-GEMM SM contention (-3.57ms @ S=64, -5.07ms @ S=96!).
+                shared_experts_overlapping = False
+                run_se_on_main_under_ag = (
+                    async_ep_a2a is not None
+                    and self._shared_experts is not None
+                    and shared_experts_input is not None
+                )
+                if self._shared_experts is not None and not run_se_on_main_under_ag:
+                    shared_experts_overlapping = self._shared_experts.maybe_forward_async(
+                        shared_experts_input
+                    )
+                    self._shared_experts._ran_sync = not shared_experts_overlapping
+
+                # If the Runner holds the gate, apply it after the stream sync,
+                # so it can run overlapped with the
+                # NOTE: in future PR, MoE runner will always hold the gate.
+                if self.gate is not None and pre_routed is None and hidden_states.shape[0] > 48:
+                    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                        fire_pending_mhc_coeff as _fire_mhc,
+                    )
+                    _fire_mhc(hidden_states.device)
+                if self.gate is not None:
+                    if pre_routed is not None:
+                        router_logits = pre_routed  # type: ignore[assignment]
+                    elif self._fse_fuse_gate:
+                        router_logits = dispatch_unquantized_gemm()(
+                            self, hidden_states, self._combined_gate_weight, None
+                        )
+                    else:
+                        router_logits, _ = self.gate(hidden_states)
+
+                if run_se_on_main_under_ag:
+                    if (
+                        pre_routed is not None
+                        and async_ep_a2a is not None
+                        and hasattr(async_ep_a2a, "try_enqueue_async_meta_dispatch")
+                    ):
+                        async_ep_a2a.try_enqueue_async_meta_dispatch(
+                            hidden_states, pre_routed[0], pre_routed[1]
+                        )
+                    assert self._shared_experts is not None
+                    se_idx = self._shared_experts._output_idx
+                    assert self._shared_experts._output[se_idx] is None
+                    self._shared_experts._ran_sync = True
+                    self._shared_experts._output[se_idx] = self._shared_experts._layer(
+                        shared_experts_input
+                    )
+
+                # TODO(bnell): parts of the dispatch/combine steps will go away once
+                # #32567 lands and the remaining kernels are made MKs.  The PCP
+                # code will probably remain
+                hidden_states, router_logits, hidden_states_scale = self._maybe_dispatch(
+                    hidden_states,
+                    router_logits,
+                    input_ids=input_ids,
+                    async_ep_hs_handle=async_ep_hs_handle,
+                )
+
+                shared_output, hidden_states = self._apply_quant_method(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    shared_experts_input=shared_experts_input,
+                    input_ids=input_ids,
+                    shared_experts_overlapping=shared_experts_overlapping,
+                    hidden_states_scale=hidden_states_scale,
+                )
+
+                return self._maybe_combine(
+                    shared_output,
+                    hidden_states,
+                )
+            finally:
+                if async_ep_a2a is not None:
+                    async_ep_a2a.clear_pending_async_hs_dispatch(hidden_states.device)
 
     #########################################################
     #

@@ -105,7 +105,7 @@ COEF_THREADS = 256
 COEF_WARPS = COEF_THREADS // 32
 MIXES_PER_WARP = MIXES // COEF_WARPS
 # The most rows these kernels take; larger batches keep the stock kernels.
-MAX_ROWS = 256
+MAX_ROWS = 384
 MAX_ROW_GROUPS = MAX_ROWS // ROW_GROUP
 # CoefficientsMma: hidden columns per CTA; the projection width each of its
 # eight warps multiplies (a stream's half of the slice) in m16n8k16 tiles,

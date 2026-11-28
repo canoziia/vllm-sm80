@@ -244,6 +244,7 @@ class DeepseekV4MoE(nn.Module):
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
         image_sentinel_lo: int = IMAGE_SENTINEL_BASE_ID,
+        disable_ep: bool = False,
     ):
         super().__init__()
 
@@ -251,7 +252,8 @@ class DeepseekV4MoE(nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
-        self.use_sequence_parallel = use_sequence_parallel
+        self.disable_ep = disable_ep
+        self.use_sequence_parallel = False if disable_ep else use_sequence_parallel
         self.reduce_results = reduce_results
         moe_backend = vllm_config.kernel_config.moe_backend
         self.use_native_mega_moe = moe_backend in NATIVE_MEGA_MOE_BACKENDS
@@ -436,12 +438,19 @@ class DeepseekV4MoE(nn.Module):
         prefix: str,
     ) -> None:
         parallel_config = vllm_config.parallel_config
-        ep_group = get_ep_group()
-        ep_size = ep_group.world_size
-        ep_rank = ep_group.rank_in_group
+        if self.disable_ep:
+            ep_size = 1
+            ep_rank = 0
+            enable_eplb = False
+            num_redundant_experts = 0
+        else:
+            ep_group = get_ep_group()
+            ep_size = ep_group.world_size
+            ep_rank = ep_group.rank_in_group
+            enable_eplb = parallel_config.enable_eplb
+            num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
 
-        eplb_config = parallel_config.eplb_config
-        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_redundant_experts = num_redundant_experts
         self.n_shared_experts = config.n_shared_experts or 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
@@ -472,9 +481,10 @@ class DeepseekV4MoE(nn.Module):
             image_sentinel_lo=self.image_sentinel_lo,
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
-            enable_eplb=parallel_config.enable_eplb,
-            num_redundant_experts=eplb_config.num_redundant_experts,
+            enable_eplb=enable_eplb,
+            num_redundant_experts=num_redundant_experts,
             is_sequence_parallel=self.use_sequence_parallel,
+            disable_ep=self.disable_ep,
         )
 
     def forward(

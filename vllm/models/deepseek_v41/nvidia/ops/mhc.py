@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
+import os
 from functools import cache, partial
 from typing import TYPE_CHECKING, cast
 
@@ -65,7 +66,9 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
 
 # The SM80 mHC kernels (specialized_decode/ampere/mhc.py) take boundaries of
 # up to this many rows; larger ones keep the TileLang kernels.
-AMPERE_MHC_MAX_TOKENS = 256
+# Raised to 384 so 64-req/DP DSpark draft batches (M=320 at K=5) stay on
+# CuTe DSL mHC + PIX AmpereAllReduce instead of falling back to NCCL/TileLang.
+AMPERE_MHC_MAX_TOKENS = 384
 # SM90 runs the same kernels up to this many rows, with the coefficients on
 # CUDA cores (see ``_uses_mma``): on H100 at TP8 with five draft tokens they
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
@@ -116,8 +119,22 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
     from ..specialized_decode.ampere.mhc import HC, MAX_ROWS, prepare, supports
 
     assert MAX_ROWS == AMPERE_MHC_MAX_TOKENS
+    dev_idx = torch.accelerator.current_device_index()
     if supports(1, hidden_size, HC):
-        prepare(torch.accelerator.current_device_index(), hidden_size)
+        prepare(dev_idx, hidden_size)
+    # Pre-compile Ampere SparseMLA head_rows=16/32 CuTe DSL kernels before
+    # serving so first live decode at c=64/96/192 never hits a 9.5s JIT stall.
+    if os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "1") == "1":
+        from ..specialized_decode.ampere.sparse_mla import (
+            _merge_kernel,
+            _partial_kernel,
+        )
+
+        for ir in (False, True):
+            for hc in (False, True):
+                _partial_kernel(dev_idx, hc, 32, False, ir)
+                _partial_kernel(dev_idx, hc, 16, False, ir)
+            _merge_kernel(dev_idx, ir)
 
 
 def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> bool:
@@ -446,9 +463,15 @@ def ampere_all_reduce_ready() -> bool:
 def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:
     """The TP all-reduce of a partial sum the model reduces itself (a
     sublayer output, the embedding's vocabulary shards): the SM80 two-shot
-    Lamport kernel for the rows it takes, else the TP group's."""
+    Lamport kernel for the rows it takes, else Copy-Engine PIX DMA, else NCCL."""
     if _ampere_all_reduce is not None and _ampere_all_reduce.supports(x):
         return _ampere_all_reduce(x)
+    from ..specialized_decode.ampere.ep_collectives import (
+        try_tp_dma_all_reduce_inplace,
+    )
+
+    if x.is_contiguous() and try_tp_dma_all_reduce_inplace(x):
+        return x
     return get_tp_group().all_reduce(x)
 
 
@@ -863,9 +886,81 @@ def mhc_shifted_post_pre(
 
     assert isinstance(x, torch.Tensor)
     if _split_projection(residual, residual.shape[1] * residual.shape[2], norm_weight):
-        # SM80 prefill: the stock post kernel, then the split-k projection
-        # and the stock epilogue.
+        # SM80 prefill: fuse post + collapse + RMSNorm in Ampere CuTe DSL
+        # `mhc_post_collapse`, then split-k `mhc_projection` + stats-only
+        # Sinkhorn epilogue (eliminates the redundant residual read in
+        # MHC_PRE_NORM_KERNEL and beats TileLang by ~1.11x).
         assert norm_weight is not None
+        from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+
+        from ..specialized_decode.ampere.mhc import (
+            mhc_post_collapse,
+            supports as ampere_mhc_supports,
+        )
+        from ..specialized_decode.ampere.mhc_projection import mhc_projection
+
+        num_tokens, hc_mult, hidden_size = residual.shape
+        if (
+            ampere_mhc_supports(1, hidden_size, hc_mult)
+            and os.environ.get("VLLM_DSV41_PREFILL_AMPERE_MHC", "1") == "1"
+        ):
+            residual, layer_input, aux = mhc_post_collapse(
+                x.contiguous(),
+                residual,
+                post_layer_mix.reshape(num_tokens, hc_mult).contiguous(),
+                comb_res_mix,
+                pre_mix,
+                norm_weight,
+                norm_eps,
+                capture_aux,
+            )
+            mixes, sqrsum = mhc_projection(
+                residual.view(num_tokens, hc_mult * hidden_size), fn
+            )
+            next_pre_mix = torch.empty(
+                num_tokens, hc_mult, dtype=torch.float32, device=residual.device
+            )
+            post = torch.empty_like(next_pre_mix)
+            comb = torch.empty(
+                num_tokens,
+                hc_mult * hc_mult,
+                dtype=torch.float32,
+                device=residual.device,
+            )
+            MHC_PRE_NORM_KERNEL(
+                mixes,
+                sqrsum,
+                hc_scale,
+                hc_base,
+                residual,
+                post,
+                comb,
+                layer_input,
+                norm_weight,
+                pre_mix if pre_mix is not None else post,
+                next_pre_mix,
+                aux if capture_aux else layer_input,
+                hidden_size=hidden_size,
+                rms_eps=rms_eps,
+                hc_pre_eps=hc_pre_eps,
+                hc_sinkhorn_eps=hc_sinkhorn_eps,
+                hc_post_mult_value=hc_post_mult_value,
+                sinkhorn_repeat=sinkhorn_repeat,
+                norm_eps=norm_eps,
+                hc_mult=hc_mult,
+                use_pre_mix_in=pre_mix is not None,
+                save_pre_mix=True,
+                rms_numel=hc_mult * hidden_size,
+                split_mode="stats",
+            )
+            return (
+                residual,
+                post.unsqueeze(-1),
+                comb.view(num_tokens, hc_mult, hc_mult),
+                layer_input,
+                next_pre_mix,
+                aux,
+            )
         residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
         return residual, *_mhc_pre_split(
             residual,

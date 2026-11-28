@@ -117,8 +117,12 @@ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
     group = get_tp_group()
     topo = ampere_peer_topology() or "pcie"
     row_bytes = vllm_config.model_config.hf_config.index_topk * 4
+    max_cg_rows = max(
+        MAX_ROWS,
+        int(vllm_config.compilation_config.max_cudagraph_capture_size or MAX_ROWS),
+    )
     share_cap = default_ampere_ag_capacity(
-        topo, row_bytes, MAX_ROWS // group.world_size
+        topo, row_bytes, max_cg_rows // group.world_size
     )
     # int32 indices; a rank's share of at most MAX_ROWS rows.
     _ampere_all_gather = AmpereAllGather(
@@ -868,13 +872,12 @@ class AmpereSparseAttnIndexer(SparseAttnIndexer):
         q_quant: tuple[torch.Tensor, torch.Tensor],
         weights: torch.Tensor,
     ) -> torch.Tensor:
-        """Row-sharded prefill indexer: scores ONLY [r_lo, r_hi) with no top-k exchange."""
+        """Row-sharded prefill or decode indexer: scores ONLY [r_lo, r_hi) with no top-k exchange."""
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.k_cache.prefix]
         assert isinstance(metadata, DeepseekV32IndexerMetadata)
-        assert metadata.num_decodes == 0
         dense_mha_layer = self.dense_mha_metadata_layer_name
         if dense_mha_layer:
             mla_metadata = attn_metadata.get(dense_mha_layer)
@@ -894,6 +897,41 @@ class AmpereSparseAttnIndexer(SparseAttnIndexer):
             self.topk_indices_buffer[r_lo:r_hi] = -1
         q_values, q_scale = q_quant
         q_scales = _scale_bytes(q_scale)
+        if metadata.num_decodes > 0 and metadata.num_prefills == 0:
+            decode = metadata.decode
+            assert decode is not None
+            if r_hi > r_lo:
+                group = decode.write_max_decode_len
+                local_rows = r_hi - r_lo
+                if (
+                    decode.decode_is_uniform
+                    and group > 1
+                    and (r_lo % group) == 0
+                    and (local_rows % group) == 0
+                ):
+                    num_reqs = local_rows // group
+                else:
+                    num_reqs = 0
+                _decode_rows_topk(
+                    decode,
+                    self.k_cache.kv_cache,
+                    q_values,
+                    q_scales,
+                    weights,
+                    self.topk_tokens,
+                    self.max_model_len,
+                    metadata.max_seq_len,
+                    self.topk_indices_buffer[r_lo:r_hi, : self.topk_tokens],
+                    self.candidate_blocks,
+                    self.candidate_block_size,
+                    self.candidate_write,
+                    self.topk_backend,
+                    r_lo,
+                    r_hi,
+                    num_reqs,
+                )
+            return self.topk_indices_buffer
+        assert metadata.num_decodes == 0
         if metadata.num_prefills > 0:
             _prefill_topk(
                 metadata,

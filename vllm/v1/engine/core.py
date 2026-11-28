@@ -2712,6 +2712,18 @@ class DPEngineCoreProc(EngineCoreProc):
                 not self.engines_running
                 and self.scheduler.pause_state == PauseState.UNPAUSED
             ):
+                # Coalesce concurrent long prefills arriving within a few ms of
+                # each other on an idle DP/EP cluster so all DP ranks join Step 1
+                # together instead of paying an extra ~500ms staggered EP chunk.
+                coalesce_ms = float(
+                    os.environ.get("VLLM_DSV41_DP_LONG_PREFILL_COALESCE_MS", "0")
+                )
+                if coalesce_ms > 0:
+                    n_tok = getattr(request, "num_prompt_tokens", 0) or len(
+                        getattr(request, "prompt_token_ids", ()) or ()
+                    )
+                    if n_tok >= 8192:
+                        time.sleep(coalesce_ms / 1000.0)
                 # Engines alone start waves: have the coordinator wake the others.
                 self.engines_running = True
                 self.output_queue.put_nowait(

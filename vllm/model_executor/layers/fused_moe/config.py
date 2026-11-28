@@ -1184,6 +1184,7 @@ class FusedMoEParallelConfig:
         dp_size_: int,
         sp_size_: int,
         vllm_parallel_config: ParallelConfig,
+        disable_ep: bool = False,
     ) -> "FusedMoEParallelConfig":
         """Determine MoE parallel configuration. Based on the input `tp_size_`,
         `dp_size_` and vllm's parallel config, determine what
@@ -1260,16 +1261,17 @@ class FusedMoEParallelConfig:
 
         """
         use_ep = (
-            dp_size_ * pcp_size_ * tp_size_ > 1
+            not disable_ep
+            and dp_size_ * pcp_size_ * tp_size_ > 1
             and vllm_parallel_config.enable_expert_parallel
         )
 
-        dp_size = dp_size_
+        dp_size = 1 if disable_ep else dp_size_
         dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
         pcp_size = pcp_size_
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
         tp_size, tp_rank = FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp(
-            tp_size_, dp_size_, dp_rank, pcp_size_, pcp_rank
+            tp_size_, dp_size, dp_rank, pcp_size_, pcp_rank
         )
 
         if not use_ep:
@@ -1282,10 +1284,10 @@ class FusedMoEParallelConfig:
                 dp_rank=dp_rank,
                 ep_size=1,
                 ep_rank=0,
-                sp_size=sp_size_,
+                sp_size=1 if disable_ep else sp_size_,
                 use_ep=False,
                 all2all_backend=vllm_parallel_config.all2all_backend,
-                enable_eplb=vllm_parallel_config.enable_eplb,
+                enable_eplb=False if disable_ep else vllm_parallel_config.enable_eplb,
                 mori_ep_v2=bool(vllm_parallel_config.mori_ep_v2),
             )
         # DP + EP / TP + EP / DP + TP + EP

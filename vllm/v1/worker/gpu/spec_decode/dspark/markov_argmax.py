@@ -457,12 +457,12 @@ class FusedMarkovSampler:
         shard_width = op.w2.shape[0]
 
         use_tc = (
-            2 <= num_reqs <= 32
+            2 <= num_reqs <= 64
             and self.rank_dim % 64 == 0
             and self.block_n in (128, 256)
             and op.w1.dtype in (torch.bfloat16, torch.float16)
         )
-        block_b = 16 if num_reqs <= 16 else 32
+        block_b = 16 if num_reqs <= 16 else (32 if num_reqs <= 32 else 64)
         n_steps = self.n_spec if num_steps is None else min(int(num_steps), self.n_spec)
         for step in range(n_steps):
             if use_tc:

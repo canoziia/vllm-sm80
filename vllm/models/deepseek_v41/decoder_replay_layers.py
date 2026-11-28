@@ -33,9 +33,10 @@ class ReplayBatch:
     """One forward's replay batch; `run_graph` is set when it runs in a graph."""
 
     rows: torch.Tensor
-    forward_context: ForwardContext
+    forward_context: ForwardContext | None
     run_graph: Callable[..., tuple[torch.Tensor, ...]] | None = None
     num_padded: int | None = None
+    skip_layers: bool = False
 
 
 class DecoderReplayLayers:
@@ -58,6 +59,8 @@ class DecoderReplayLayers:
         metadata_prefixes: set[str],
         first_swa_prefix: str,
         has_early_aux: Callable[[], bool] = lambda: False,
+        use_sequence_parallel: bool = False,
+        num_late_aux: Callable[[], int] = lambda: 0,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
@@ -65,6 +68,8 @@ class DecoderReplayLayers:
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
         self.has_early_aux = has_early_aux
+        self.use_sequence_parallel = use_sequence_parallel
+        self.num_late_aux = num_late_aux
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
         # Set by the model state with replay graphs: PIECEWISE model graphs of
@@ -118,8 +123,116 @@ class DecoderReplayLayers:
             return self.run_layers(hidden_states, *states)
         # Replay batch steps hold more than `window` tokens: no deferred MoE finalize.
         assert isinstance(hidden_states, torch.Tensor)
+        if replay_batch.skip_layers:
+            # All DP ranks have zero kept rows (intermediate prefill chunks whose
+            # Layer-20 KV has already been written by `write_batch_kv` above).
+            # Skip layers 21..39 completely and return zero-filled outputs matching
+            # `(hidden_states_sp, pre_mix_sp, *late_aux_full)`.
+            positions = states[0]
+            pre_mix = states[2]
+            residual = states[5]
+            assert (
+                positions is not None
+                and pre_mix is not None
+                and residual is not None
+            )
+            full_num_tokens = positions.shape[0]
+            n_late = self.num_late_aux()
+            return (
+                residual.new_zeros(residual.shape),
+                pre_mix.new_zeros(pre_mix.shape),
+                *(
+                    residual.new_zeros((full_num_tokens, residual.shape[-1]))
+                    for _ in range(n_late)
+                ),
+            )
+        assert replay_batch.forward_context is not None
         rows = replay_batch.rows
         inputs = (hidden_states, *states)
+        if self.use_sequence_parallel:
+            from vllm.models.common.ops.sequence_parallel import (
+                sp_all_gather,
+                sp_padding_mask,
+                sp_shard,
+            )
+
+            # inputs = (hidden_states, positions, input_ids, pre_mix, post_mix, res_mix, residual)
+            # Only positions (index 1) is full-length; all other non-None tensors are SP-sharded.
+            positions = inputs[1]
+            assert positions is not None
+            full_num_tokens = positions.shape[0]
+            from vllm.distributed import get_tp_group
+
+            tp_group = get_tp_group()
+            tp_size = tp_group.world_size
+            local_n = hidden_states.shape[0]
+            if rows.numel() * tp_size < full_num_tokens and local_n > 0:
+                # Select only the needed replay rows locally and all-reduce the tiny
+                # [K, ...] slice instead of all-gathering the full [4096, 4, 5120] residual.
+                tp_rank = tp_group.rank_in_group
+                local_start = tp_rank * local_n
+                local_end = local_start + local_n
+                in_local = (rows >= local_start) & (rows < local_end)
+                local_idx = (rows - local_start).clamp(0, local_n - 1)
+                row_inputs = []
+                for idx, t in enumerate(inputs):
+                    if t is None:
+                        row_inputs.append(None)
+                    elif idx == 1 or t.shape[0] == full_num_tokens:
+                        row_inputs.append(t.index_select(0, rows))
+                    else:
+                        sel = t.index_select(0, local_idx)
+                        mask = in_local.view((rows.numel(),) + (1,) * (sel.dim() - 1))
+                        sel = torch.where(mask, sel, torch.zeros_like(sel))
+                        row_inputs.append(tp_group.all_reduce(sel))
+            else:
+                full_inputs = [
+                    None
+                    if t is None
+                    else (t if idx == 1 else sp_all_gather(t)[:full_num_tokens])
+                    for idx, t in enumerate(inputs)
+                ]
+                row_inputs = [
+                    None if t is None else t.index_select(0, rows) for t in full_inputs
+                ]
+            num_padded = (
+                replay_batch.num_padded
+                if replay_batch.num_padded is not None
+                else rows.numel()
+            )
+            if num_padded > rows.numel():
+                padding = num_padded - rows.numel()
+                row_inputs = [
+                    None
+                    if t is None
+                    else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                    for t in row_inputs
+                ]
+            assert row_inputs[0] is not None
+            fc = replay_batch.forward_context
+            if fc.is_padding is not None and fc.is_padding.shape[0] == row_inputs[0].shape[0]:
+                fc.is_padding = sp_padding_mask(fc.is_padding, row_inputs[0])
+            sp_row_inputs = [
+                None if t is None else (t if idx == 1 else sp_shard(t))
+                for idx, t in enumerate(row_inputs)
+            ]
+            with override_forward_context(fc):
+                row_outputs = self.run_layers(*sp_row_inputs)
+            # row_outputs = (hidden_states_sp, pre_mix_sp, *late_aux_full)
+            out_list: list[torch.Tensor] = []
+            for idx, out in enumerate(row_outputs):
+                if idx < 2:
+                    full_out = sp_all_gather(out)[:num_padded]
+                    scattered = full_out.new_zeros(
+                        (full_num_tokens, *full_out.shape[1:])
+                    ).index_copy_(0, rows, full_out[: rows.numel()])
+                    out_list.append(sp_shard(scattered))
+                else:
+                    scattered = out.new_zeros(
+                        (full_num_tokens, *out.shape[1:])
+                    ).index_copy_(0, rows, out[: rows.numel()])
+                    out_list.append(scattered)
+            return tuple(out_list)
         with override_forward_context(replay_batch.forward_context):
             if replay_batch.run_graph is not None:
                 row_outputs = replay_batch.run_graph(rows, inputs)

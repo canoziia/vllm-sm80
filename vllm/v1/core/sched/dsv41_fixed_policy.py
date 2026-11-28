@@ -10,7 +10,12 @@ import math
 import os
 import time
 from types import SimpleNamespace
-from .dsv41_measured_policy import OnlineCostModel, Policy, _CG_CAPTURE_SIZES
+from .dsv41_measured_policy import (
+    OnlineCostModel,
+    Policy,
+    _CG_CAPTURE_SIZES,
+    costs as _static_costs,
+)
 
 
 class FixedHistoryPolicy:
@@ -94,6 +99,17 @@ class FixedHistoryPolicy:
     def choose(self, requests, concurrency, residents=None):
         result = {}
         newly_trimmed = []
+        all_k0 = bool(requests) and all(
+            (e := self.active.get(r.request_id)) is not None and e.k == 0
+            for r in requests
+            if getattr(r, "verification_draft_limit", None) is None
+        )
+        prev_conc = getattr(self, "_k0_cohort_conc", -1)
+        if all_k0 and concurrency == prev_conc:
+            self._k0_cohort_steps = getattr(self, "_k0_cohort_steps", 0) + 1
+        else:
+            self._k0_cohort_steps = 0
+            self._k0_cohort_conc = concurrency
         for r in requests:
             entry = self.active.get(r.request_id)
             if (
@@ -101,7 +117,7 @@ class FixedHistoryPolicy:
                 or getattr(r, "verification_draft_limit", None) is not None
             ):
                 continue
-            if not self.is_disabled(entry) and entry.fresh:
+            if not self.is_disabled(entry) and (entry.fresh or entry.k == 0):
                 was_trimmed = bool(getattr(entry.plugin, "trimmed", False))
                 try:
                     k = entry.plugin.choose(
@@ -110,9 +126,12 @@ class FixedHistoryPolicy:
                             concurrency=concurrency,
                             cohort_size=len(requests),
                             cost_model=self.cost_model,
+                            step_seq=self._step_seq,
+                            k0_cohort_steps=self._k0_cohort_steps,
                         )
                     )
-                    if type(k) is not int or not 1 <= k <= 5 or k > entry.k + 1:
+                    min_k = 0 if os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1" else 1
+                    if type(k) is not int or not min_k <= k <= 5 or k > entry.k + 1:
                         raise ValueError("policy width outside allowed transition")
                     avail = len(getattr(r, "spec_token_ids", ()) or ())
                     if avail > 0 and k > avail:
@@ -153,7 +172,6 @@ class FixedHistoryPolicy:
                     result[rid] = cohort_k
         if (
             len(result) >= 8
-            and self.cost_model is not None
             and os.environ.get("VLLM_DSV41_BATCH_CAP", "1") != "0"
         ):
             rids = list(result.keys())
@@ -171,6 +189,7 @@ class FixedHistoryPolicy:
                 cur_ks = [result[rid] for rid in rids]
                 b_cnt = len(rids)
                 dspark_step_ms = 0.40 if b_cnt >= 32 else (0.25 if b_cnt >= 16 else 0.15)
+                static_c_ms = [v * 1000.0 for v in _static_costs(b_cnt)]
 
                 def _batch_ms(ks_vec):
                     m_val = sum(1 + kv for kv in ks_vec)
@@ -179,13 +198,41 @@ class FixedHistoryPolicy:
                         if sz >= m_val:
                             cg_val = sz
                             break
-                    base = self.cost_model._predict_global_ms(
-                        0.4 * m_val + 0.6 * cg_val
-                    )
+                    if self.cost_model is not None:
+                        base = self.cost_model._predict_global_ms(
+                            float(b_cnt), 0.4 * m_val + 0.6 * cg_val
+                        )
+                    else:
+                        eff_m = 0.4 * m_val + 0.6 * cg_val
+                        eff_k = max(1.0, min(5.0, eff_m / max(1, b_cnt) - 1.0))
+                        lo_i = int(eff_k) - 1
+                        hi_i = min(4, lo_i + 1)
+                        frac = eff_k - (lo_i + 1)
+                        base = (
+                            static_c_ms[lo_i] * (1.0 - frac)
+                            + static_c_ms[hi_i] * frac
+                        )
                     return base + (max(ks_vec) - 1) * dspark_step_ms
 
                 max_minority = max(2, b_cnt // 4)
-                while max(cur_ks) > 1:
+                # If >=75% of the batch already chose k=0 (DSpark bypass), cap
+                # any <=25% minority stragglers at k=1..5 to k=0 when all-k=0
+                # batch throughput beats mixed-k (where even 1 straggler forces
+                # all DP ranks to pay full DSpark + wider batch).
+                k0_cnt = sum(1 for kv in cur_ks if kv == 0)
+                if k0_cnt > 0 and (b_cnt - k0_cnt) <= max_minority:
+                    from .dsv41_measured_policy import cost0 as _static_cost0
+
+                    c0_s = _static_cost0(b_cnt)
+                    if c0_s is not None and c0_s > 0.0:
+                        c0_ms = c0_s * 1000.0
+                        cur_toks = sum(
+                            1.0 if cur_ks[i] == 0 else Es[i][cur_ks[i] - 1]
+                            for i in range(b_cnt)
+                        )
+                        if (b_cnt / c0_ms) > (cur_toks / _batch_ms(cur_ks)) * 1.01:
+                            cur_ks = [0] * b_cnt
+                while max(cur_ks) > 1 and min(cur_ks) >= 1:
                     hi = max(cur_ks)
                     at_hi = [i for i, kv in enumerate(cur_ks) if kv == hi]
                     # Only cap a true minority (<=25%) of trimmed outlier requests;
@@ -363,6 +410,8 @@ class FixedHistoryPolicy:
         entry = self.active.get(request.request_id)
         if entry is None or self.is_disabled(entry):
             return None
+        if entry.k == 0:
+            return 0
         if not getattr(entry.plugin, "trimmed", False) or entry.k >= 5:
             return 5
         diag = getattr(entry.plugin, "diagnostics", None)

@@ -63,6 +63,13 @@ TUNED = {
     (15360, 5120): (1, 108),  # DSpark main_proj
     (5120, 1536): (3, 72),    # DSpark context_wkv_proj
     (6144, 6400): (1, 100),   # Engram wkv (TP=4)
+    # TP=2 shapes (tuned for 108-SM GA100, cold-L2)
+    (1280, 16384): (1, 64),   # q_b (TP=2)
+    (1280, 20480): (1, 80),   # fused wq_b + indexer.wq_b (TP=2)
+    (4096, 5120): (1, 80),    # o (TP=2)
+    (5120, 2304): (1, 64),    # DSpark shared w13 (TP=2)
+    (1152, 5120): (2, 80),    # DSpark shared w2 (TP=2)
+    (6144, 12800): (1, 96),   # Engram wkv (TP=2)
 }
 # Shapes where static split-K beats stream-K even at M <= 8 (cold-L2 on 108-SM GA100):
 SPLITK_M8 = {
@@ -83,6 +90,15 @@ KSPLIT_NOBAR_M8 = {
     (576, 5120): 1,    # shared_w2: W4 TP1 ST4 GPU1 S=1 (80 CTAs, 0-part)
     (6144, 6400): 5,   # engram_wkv: W8 TP1 ST3 GPU1 S=1 (100 CTAs, 0-part, 1685 GB/s!)
     (15360, 5120): 5,  # main_proj: W8 TP1 ST3 GPU1 S=1 (80 CTAs, 0-part)
+    # TP=2 / SP=True shapes (cold-L2 GA100: 2.8x-5.9x vs Marlin)
+    (1280, 16384): 2,  # wq_b (TP=2): 25.6us vs 81.9us Marlin
+    (1280, 20480): 2,  # wq_b+idx (TP=2, supports SPLIT): 29.7us vs 81.9us Marlin
+    (4096, 5120): 5,   # wo_b (TP=2): 25.6us vs 79.9us Marlin
+    (5120, 4608): 5,   # shared_w13 (SP=True): 28.7us vs 79.9us Marlin
+    (2304, 5120): 1,   # shared_w2 (SP=True): 17.4us vs 82.9us Marlin
+    (5120, 2304): 3,   # DSpark shared_w13 (TP=2): 19.5us vs 78.9us Marlin
+    (1152, 5120): 1,   # DSpark shared_w2 (TP=2): 13.3us vs 78.9us Marlin
+    (6144, 12800): 2,  # engram_wkv (TP=2): 60.4us vs 85.0us Marlin
 }
 # Round 12 TB=2 no-barrier warp K-split (M = 9..16, cold-L2 A/B on 126-SM GA100):
 #   qkv_a 16.3->11.6us, wo_b 15.5->11.2us, wq_b+idx 19.5->14.7us,
@@ -96,6 +112,50 @@ KSPLIT_NOBAR_M16 = {
     (576, 5120): 17,    # shared_w2: W4 TP1 ST3 GPU1 S=1 TB=2 (80 CTAs, 0-part)
     (6144, 6400): 13,   # engram_wkv: W8 TP1 ST3 GPU1 S=1 TB=2 (100 CTAs, 0-part)
     (15360, 5120): 13,  # main_proj: W8 TP1 ST3 GPU1 S=1 TB=2 (80 CTAs, 0-part)
+    # TP=2 / SP=True shapes (M=9..16)
+    (1280, 16384): 17,  # wq_b (TP=2): 20.68us
+    (1280, 20480): 19,  # wq_b+idx (TP=2, supports SPLIT): 25.01us
+    (4096, 5120): 13,   # wo_b (TP=2, 8W S=1): 16.55us (-3.62us!)
+    (2304, 5120): 13,   # shared_w2 (SP=True, 8W S=1 lock-free!): 13.36us (-4.84us!)
+    (5120, 2304): 10,   # DSpark shared_w13 (TP=2): 19.5us
+    (1152, 5120): 17,   # DSpark shared_w2 (TP=2, S=1): 8.85us
+    (6144, 12800): 12,  # engram_wkv (TP=2): 60.4us
+}
+# Wave 39 TB=3/4/6/8 no-barrier warp K-split (M=17..64, cold-L2 tuned on 126-SM GA100):
+# Eliminates 130x/step splitk_reduce + FP32 partial HBM roundtrips (-0.5 to -1.1ms/step!).
+# Note: shared_w2 (2304, 5120) uses S=1 (0-part, 100% lock-free on aux_stream()).
+KSPLIT_NOBAR_M24 = {
+    (5120, 1792): 35,   # qkv_a: 11.86us vs 16.64us splitk (-4.78us!)
+    (4096, 5120): 39,   # wo_b (8W S=1): 18.39us vs 21.26us (-2.87us!)
+    (1280, 16384): 36,  # wq_b (4W ST4 S=1): 23.52us vs 32.01us (-8.48us!)
+    (1280, 20480): 38,  # wq_b+idx (4W TP2 S=1, supports SPLIT): 26.04us vs 30.90us (-4.86us!)
+    (2304, 5120): 39,   # shared_w2 (8W S=1 lock-free): 13.92us vs 20.80us (-6.88us!)
+    (5120, 1536): 37,   # DSpark ctx (S=5): 13.06us vs 20.76us (-7.70us!)
+    (1152, 5120): 36,   # DSpark w2 (S=1): 8.79us vs 14.28us (-5.49us!)
+}
+KSPLIT_NOBAR_M32 = {
+    (5120, 1792): 40,   # qkv_a: 14.72us vs 18.65us (-3.93us!)
+    (4096, 5120): 49,   # wo_b (8W S=1): 22.98us vs 26.21us (-3.24us!)
+    (1280, 16384): 44,  # wq_b (4W ST4 S=1): 28.4us vs 29.2us c46
+    (1280, 20480): 48,  # wq_b+idx (4W TP2 S=1 split): 28.2us vs 37.4us (-9.2us!)
+    (2304, 5120): 49,   # shared_w2 (8W S=1 lock-free): 15.14us vs 19.84us (-4.70us!)
+    (15360, 5120): 49,  # DSpark main (8W S=1): 85.62us vs 90.16us (-4.54us!)
+    (5120, 1536): 47,   # DSpark ctx (S=5): 15.01us vs 20.72us (-5.71us!)
+    (1152, 5120): 41,   # DSpark w2 (S=1): 10.16us vs 15.30us (-5.14us!)
+}
+KSPLIT_NOBAR_M48 = {
+    (5120, 1792): 60,   # qkv_a: 17.02us vs 19.77us (-2.76us!)
+    (4096, 5120): 64,   # wo_b (8W S=1): 29.14us vs 31.24us (-2.10us!)
+    (1280, 16384): 61,  # wq_b (4W S=1): 28.96us vs 37.25us (-8.29us!)
+    (2304, 5120): 64,   # shared_w2 (8W S=1 lock-free): 18.89us vs 23.88us (-4.98us!)
+}
+KSPLIT_NOBAR_M64 = {
+    (5120, 1792): 80,   # qkv_a: 20.55us vs 20.66us (1 kernel)
+    (4096, 5120): 84,   # wo_b (8W S=1): 32.46us vs 36.58us (-4.13us!)
+    (1280, 16384): 81,  # wq_b (4W S=1): 37.74us vs 38.63us (-0.89us!)
+    (2304, 5120): 84,   # shared_w2 (8W S=1 lock-free): 20.45us vs 25.03us (-4.58us!)
+    (5120, 1536): 87,   # DSpark ctx (S=5): 20.17us
+    (1152, 5120): 81,   # DSpark w2 (S=1): 12.42us vs 16.74us (-4.33us!)
 }
 MAX_WARPS = 128 * 2 * 4
 _SCRATCH: dict[tuple[int | None, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -129,7 +189,7 @@ def layer_ok(weight_scale: torch.Tensor) -> bool:
 
 def _make_scratch_buffers(device: torch.device, stream: torch.cuda.Stream):
     with torch.cuda.stream(stream):
-        part = torch.empty(MAX_WARPS * 32 * 16, dtype=torch.float32, device=device)
+        part = torch.empty(max(MAX_WARPS * 32 * 16, 1048576), dtype=torch.float32, device=device)
         part.view(torch.int32).fill_(-1)  # stream-K sentinel; re-armed by the kernel after use
         cnt = torch.zeros(1024, dtype=torch.int32, device=device)  # reserved
         part4 = torch.empty(max(_T.SCRATCH_FLOATS, 1), dtype=torch.float32, device=device)
@@ -175,10 +235,19 @@ def select(M: int, K: int, N: int):
             return ("splitk",) + sp8
         e = TUNED.get((K, N))
         return ("streamk",) + e if e else None
-    if M <= 16:
-        kn16 = KSPLIT_NOBAR_M16.get((K, N))
-        if kn16 is not None and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
-            return ("ksplit_nobar", kn16, 0)
+    if M <= 64 and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
+        if M <= 16:
+            kn = KSPLIT_NOBAR_M16.get((K, N))
+        elif M <= 24:
+            kn = KSPLIT_NOBAR_M24.get((K, N))
+        elif M <= 32:
+            kn = KSPLIT_NOBAR_M32.get((K, N))
+        elif M <= 48:
+            kn = KSPLIT_NOBAR_M48.get((K, N))
+        else:
+            kn = KSPLIT_NOBAR_M64.get((K, N))
+        if kn is not None:
+            return ("ksplit_nobar", kn, 0)
     tab, kind = (_T.SPLITK_TIERS, "splitk") if M <= 64 else (_T.SPLITK_WIDE_TIERS, "splitk_wide")
     for t in sorted(tab):
         if M <= t:
@@ -275,7 +344,7 @@ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor
     M = x2.size(0)
     if (
         M < 1
-        or M > 192
+        or M > 384
         or x2.dtype != torch.bfloat16
         or x2.stride(1) != 1
         or x2.stride(0) % 8
@@ -289,12 +358,24 @@ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor
     part, _cnt, part4 = scr
     w, s = layer.weight, layer.weight_scale.view(torch.uint8)
     half_n = size_n // 2
-    if M <= 16:
-        if size_k == 5120 and size_n == 1152 and hasattr(ops, "ksplit_nobarrier_swiglu"):
-            out = torch.empty(M, half_n, dtype=torch.bfloat16, device=x2.device)
-            cfg_sw = 0 if M <= 8 else 13  # 36 CTAs (low W13 contention)
-            ops.ksplit_nobarrier_swiglu(x2, w, s, out, part, cfg_sw, float(limit))
-            return out.reshape(*x.shape[:-1], half_n)
+    if M <= 32:
+        # On SP=True backbone (5120, 4608), shared_w13 runs on aux_stream()
+        # concurrently with mxfp4_dec2; at M > 8 fall through to lock-free
+        # splitk_swiglu. For DSpark (5120, 2304) on main stream, ksplit_nobarrier
+        # swiglu wins up to M=32.
+        _sw_cfgs = {
+            (5120, 1152): (0, 13, None, None),  # TP=4 shared_w13
+            (5120, 2304): (3, 13, 33, 43),      # TP=2 DSpark shared_w13 (M<=32)
+            (5120, 4608): (2, None, None, None),  # SP=True backbone shared_w13 (M<=8 only)
+        }
+        sw_quad = _sw_cfgs.get((size_k, size_n))
+        if sw_quad is not None and hasattr(ops, "ksplit_nobarrier_swiglu"):
+            idx = 0 if M <= 8 else (1 if M <= 16 else (2 if M <= 24 else 3))
+            cfg_sw = sw_quad[idx]
+            if cfg_sw is not None:
+                out = torch.empty(M, half_n, dtype=torch.bfloat16, device=x2.device)
+                ops.ksplit_nobarrier_swiglu(x2, w, s, out, part, cfg_sw, float(limit))
+                return out.reshape(*x.shape[:-1], half_n)
         if M <= 8:
             return None
     sel = select(M, size_k, size_n)

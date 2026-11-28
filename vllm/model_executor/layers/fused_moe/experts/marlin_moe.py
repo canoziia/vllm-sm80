@@ -346,8 +346,10 @@ def fused_marlin_moe(
 
     # M block size selection logic
     # TODO: tune this further for specific models
+    # DSpark TP2 (E=128, topk=3, M=320 -> 0.9375 tokens/expert/8): BS=8 beats BS=16 by -0.44ms/2L!
+    _bs_ratio = 1.0 if (E == 128 and topk == 3) else 0.9
     for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
+        if M * topk / E / block_size_m < _bs_ratio:
             break
 
     import os
@@ -378,8 +380,24 @@ def fused_marlin_moe(
         ):
             prefill_block_lists = pp.lists(topk_ids, w1.size(0), expert_map)
 
+    use_hybrid_align = (
+        prefill_block_lists is None
+        and _dsv4_mxfp4_decode.will_use_hybrid(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            quant_type,
+            expert_map,
+            workspace,
+        )
+    )
     if prefill_block_lists is not None:
         _, sorted_token_ids, expert_ids, num_tokens_post_padded = prefill_block_lists[0]
+    elif use_hybrid_align:
+        # Hybrid dec2+Marlin runs its own O(S) align_hybrid_ep kernel directly.
+        _dsv4_mxfp4_decode.pop_prealigned(topk_ids, E, block_size_m)
+        sorted_token_ids = expert_ids = num_tokens_post_padded = None
     elif (
         pre_aligned := _dsv4_mxfp4_decode.pop_prealigned(topk_ids, E, block_size_m)
     ) is not None:
@@ -443,6 +461,7 @@ def fused_marlin_moe(
             output=output,
             global_num_experts=global_num_experts,
             mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
+            workspace=workspace,
         )
         if moe_output is not None:
             moe_output, summed = moe_output
@@ -451,6 +470,14 @@ def fused_marlin_moe(
                 return moe_output
             moe_output = moe_output.view(-1, topk, K)
     if moe_output is None:
+        if sorted_token_ids is None:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                topk_ids,
+                block_size_m,
+                global_num_experts,
+                expert_map,
+                ignore_invalid_experts=True,
+            )
         moe_output = _fused_marlin_moe(
             hidden_states=hidden_states,
             w1=w1,

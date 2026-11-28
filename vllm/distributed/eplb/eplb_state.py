@@ -556,10 +556,14 @@ class EplbState:
             device=self.device,
         )
 
-        # Set the initial progress of rearrangement to 3/4
+        # Cap initial warmup countdown so large step_intervals still trigger
+        # the first rebalance promptly after filling the observation window.
         eplb_step_interval = self.parallel_config.eplb_config.step_interval
+        warmup_steps = min(
+            eplb_step_interval // 4, self.expert_load_window_size + 20
+        )
         self.expert_rearrangement_step = max(
-            0, eplb_step_interval - eplb_step_interval // 4
+            0, eplb_step_interval - warmup_steps
         )
         self.expert_rearrangement_step_interval = eplb_step_interval
 

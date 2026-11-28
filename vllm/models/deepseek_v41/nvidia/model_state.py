@@ -186,7 +186,7 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
         return None
     compilation = vllm_config.compilation_config
     max_graph_tokens = 0
-    if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+    if compilation.cudagraph_mode.has_piecewise_cudagraphs():
         max_graph_tokens = compilation.max_cudagraph_capture_size or 0
     scheduler = vllm_config.scheduler_config
     spec = vllm_config.speculative_config
@@ -598,6 +598,7 @@ class DeepseekV41ModelState(DefaultModelState):
         keeps_rows = self._keeps_rows_np[idx_mapping_np]
         pcp = input_batch.pcp
         num_padded: int | None = None
+        can_skip_local = False
         if pcp is not None:
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
@@ -624,6 +625,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 seq_lens - layers.window,
                 0,
             )
+            tail_start: np.ndarray | None = None
             if self._skip_tail_min_remaining is not None:
                 tail_start = (
                     input_batch.prefill_len_np[:num_reqs]
@@ -647,15 +649,47 @@ class DeepseekV41ModelState(DefaultModelState):
             needs_replay_batch = force_replay_batch or bool(
                 ((kept_lens < query_lens) | floored)[prefilling].any()
             )
+            if (
+                not force_replay_batch
+                and capture_desc is None
+                and tail_start is not None
+                and os.environ.get("VLLM_DSV41_SKIP_EMPTY_REPLAY", "1") == "1"
+            ):
+                can_skip_local = bool(
+                    is_dummy
+                    or (
+                        num_reqs > 0
+                        and bool(prefilling.all())
+                        and bool((~keeps_rows).all())
+                        and bool((tail_start >= seq_lens).all())
+                    )
+                )
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
+        tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+        if (
+            self.vllm_config.parallel_config.enable_expert_parallel
+            and tp_size > 1
+            and self.vllm_config.parallel_config.data_parallel_size > 1
+        ):
+            num_padded = max(tp_size, ((num_padded + tp_size - 1) // tp_size) * tp_size)
         dp_tokens = None
+        all_skip = can_skip_local
         if self.vllm_config.parallel_config.data_parallel_size > 1:
-            needs_replay_batch, dp_tokens = self._agree_across_dp(
-                needs_replay_batch, num_padded
+            needs_replay_batch, dp_tokens, all_skip = self._agree_across_dp(
+                needs_replay_batch, num_padded, can_skip_local
             )
         if not needs_replay_batch:
+            return
+        if all_skip:
+            layers.replay_batch = ReplayBatch(
+                self._kept_rows[:0],
+                None,
+                None,
+                0,
+                skip_layers=True,
+            )
             return
 
         cudagraphs, run_graph = self.replay_cudagraphs, None
@@ -730,7 +764,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
             ),
             run_graph,
-            num_padded if self.pcp_size > 1 else None,
+            num_padded if num_padded > num_tokens else None,
         )
 
     def capture_inner_cudagraphs(
@@ -838,19 +872,19 @@ class DeepseekV41ModelState(DefaultModelState):
         return kept_batch, kept_slot_mappings
 
     def _agree_across_dp(
-        self, needs_replay_batch: bool, num_tokens: int
-    ) -> tuple[bool, torch.Tensor | None]:
-        """Whether any rank needs a replay batch and, if so, each rank's token count."""
+        self, needs_replay_batch: bool, num_tokens: int, can_skip: bool = False
+    ) -> tuple[bool, torch.Tensor | None, bool]:
+        """Whether any rank needs a replay batch, each rank's token count, and whether all can skip."""
         parallel_config = self.vllm_config.parallel_config
-        agreed = torch.zeros(2, parallel_config.data_parallel_size, dtype=torch.int32)
+        agreed = torch.zeros(3, parallel_config.data_parallel_size, dtype=torch.int32)
         agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
-            [needs_replay_batch, num_tokens]
+            [needs_replay_batch, num_tokens, can_skip]
         )
         if not should_skip_dp_coordination():
             dist.all_reduce(agreed, group=get_dp_group().cpu_group)
         if not agreed[0].any():
-            return False, None
-        return True, agreed[1]
+            return False, None, False
+        return True, agreed[1], bool(agreed[2].all())
 
     def _init_replay_attn_groups(
         self,

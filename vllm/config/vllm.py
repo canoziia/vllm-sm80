@@ -3505,7 +3505,10 @@ class VllmConfig:
                 or spec_config.num_speculative_tokens != 5
                 or spec_config.draft_sample_method != "greedy"
                 or not valid_pp_tp_dcp
-                or parallel.data_parallel_size != 1
+                or (
+                    parallel.data_parallel_size != 1
+                    and parallel.pipeline_parallel_size != 1
+                )
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.use_ubatching
                 or self.lora_config is not None

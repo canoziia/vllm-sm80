@@ -1155,6 +1155,7 @@ def _engram_lookup_kernel(
     SOFTWARE_FP8: tl.constexpr = False,
     W_STRIDE_R: tl.constexpr = 0,
     S_STRIDE_R: tl.constexpr = 0,
+    STORE_OWNED_ONLY: tl.constexpr = False,
 ):
     """Gather FP8 or MXFP4 rows as dequantized BF16, or FP8 rows as packed
     values/scales (copied WORD at a time).
@@ -1228,12 +1229,13 @@ def _engram_lookup_kernel(
                 mask=owned[:, None],
                 other=0,
             )
+            store_mask = owned[:, None] if STORE_OWNED_ONLY else valid[:, None]
             tl.store(
-                out_row[:, None] + value_words[None, :], values, mask=valid[:, None]
+                out_row[:, None] + value_words[None, :], values, mask=store_mask
             )
             out_row += DIM // word_bytes
             tl.store(
-                out_row[:, None] + scale_words[None, :], scale, mask=valid[:, None]
+                out_row[:, None] + scale_words[None, :], scale, mask=store_mask
             )
         else:
             if PACKED_FP4:
@@ -1270,10 +1272,11 @@ def _engram_lookup_kernel(
                 decoded = tl.where((code & 0x80) != 0, -decoded, decoded)
             else:
                 decoded = values.to(tl.float32)
+            store_mask = owned[:, None] if STORE_OWNED_ONLY else valid[:, None]
             tl.store(
                 out + dst[:, None] * DIM + cols[None, :],
                 (decoded * scale).to(tl.bfloat16),
-                mask=valid[:, None],
+                mask=store_mask,
             )
 
 
@@ -1364,6 +1367,14 @@ def gather_engram_hashes(
             (slot - hash_ids.shape[0], *hash_ids.shape[1:]), DEAD_ID
         )
         hash_ids = torch.cat((hash_ids, pad))
+    if hash_ids.is_cuda and os.environ.get("VLLM_DSV41_ENGRAM_DP_A2A", "1") == "1":
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            try_dp_engram_hash_all_gather,
+        )
+
+        fast = try_dp_engram_hash_all_gather(hash_ids)
+        if fast is not None:
+            return fast
     return dp_group.all_gather(hash_ids, dim=0)
 
 
@@ -1718,7 +1729,16 @@ class ParallelEngramEmbedding(nn.Module):
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
         self.dp_size = get_engram_dp_size()
-        if dp_shared_memory:
+        # Cross-container / multi-DP pre-populated Engram SHM dir holds the full
+        # packed table on host tmpfs. Keep DP head sharding when cudaHostRegister
+        # is requested across DP > 1 so the 12 hash heads split symmetrically
+        # across all TP*DP GPUs (e.g. TP=2 x DP=3 = 6 GPUs -> 2 heads / 31.47 GiB
+        # per GPU, 1x 188.83 GiB total cudaHostRegister instead of DPx).
+        if _engram_shm_dir() and cpu_offload and layer_id is not None:
+            self.dp_shared_memory = False
+            if not _engram_shm_register_cuda():
+                self.dp_size = 1
+        elif dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
             if self.dp_size <= 1:
@@ -1814,6 +1834,12 @@ class ParallelEngramEmbedding(nn.Module):
         self._shm_cpu_only: bool = False
         self._shm_keepalive: list[object] = []
         self._shm_multi_shards: list[tuple[np.ndarray, np.ndarray, int]] | None = None
+        self._shm_uva_host_shards: (
+            list[tuple[torch.Tensor, torch.Tensor, int, int]] | None
+        ) = None
+        self._shm_uva_views: (
+            list[tuple[torch.Tensor, torch.Tensor, int, int]] | None
+        ) = None
         self._shm_w_ptrs: object = None
         self._shm_s_ptrs: object = None
         self._shm_row_ends: object = None
@@ -1911,6 +1937,9 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
             )
+        shm_dir = _engram_shm_dir()
+        if shm_dir and self.cpu_offload and self.layer_id is not None:
+            return self._allocate_from_shm_dir(shm_dir, weight_dtype, scale_dim)
         if self.dp_shared_memory:
             group = get_engram_dp_group()
             assert group is not None
@@ -1924,9 +1953,6 @@ class ParallelEngramEmbedding(nn.Module):
             self._shared_memory = storage
             self._weight_loader = storage.load_weight
             return storage.weight, storage.weight_scale_inv
-        shm_dir = _engram_shm_dir()
-        if shm_dir and self.cpu_offload and self.layer_id is not None:
-            return self._allocate_from_shm_dir(shm_dir, weight_dtype, scale_dim)
         # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
         if self.use_thp or current_platform.is_rocm():
             weight_bytes = self.part_num_embeddings * self.row_bytes
@@ -2009,6 +2035,13 @@ class ParallelEngramEmbedding(nn.Module):
         TP2 Prefill) map ``PROT_READ`` without CUDA registration and read via
         C++ ``engram_cpu_gather_*_multi`` -> pinned staging -> async H2D DMA.
         """
+        if self.part_num_embeddings == 0:
+            self._shm_preloaded = True
+            self._shm_cpu_only = False
+            return (
+                torch.empty((0, self.row_bytes), dtype=weight_dtype, device="cpu"),
+                torch.empty((0, scale_dim), dtype=torch.uint8, device="cpu"),
+            )
         root = Path(shm_dir)
         manifest_path = root / "manifest.json"
         if not manifest_path.is_file():
@@ -2036,22 +2069,24 @@ class ParallelEngramEmbedding(nn.Module):
                 f"vs model=({self.dim}, {self.block_size}, {self.packed_fp4})"
             )
 
-        selected = sorted(
-            (
-                s
-                for s in lmeta["shards"]
-                if int(s["vocab_start"]) >= self.vocab_start_idx
-                and int(s["vocab_end"]) <= self.vocab_end_idx
-            ),
-            key=lambda s: int(s["vocab_start"]),
-        )
+        # Collect all manifest shards overlapping [vocab_start_idx, vocab_end_idx),
+        # supporting both exact shard boundaries (e.g. 4 shm shards -> TP4/TP2)
+        # and sub-sliced overlaps (e.g. 4 shm shards -> 6 symmetric TP2xDP3 ranks,
+        # each mapping exactly 2 hash heads = 31.47 GiB, 1x 188.83 GiB total).
+        overlaps: list[tuple[dict, int, int, int]] = []
+        for s in sorted(lmeta["shards"], key=lambda x: int(x["vocab_start"])):
+            sv_start = int(s["vocab_start"])
+            sv_end = int(s["vocab_end"])
+            ov_start = max(sv_start, self.vocab_start_idx)
+            ov_end = min(sv_end, self.vocab_end_idx)
+            if ov_start < ov_end:
+                overlaps.append((s, ov_start, ov_end, ov_start - sv_start))
         if (
-            not selected
-            or int(selected[0]["vocab_start"]) != self.vocab_start_idx
-            or int(selected[-1]["vocab_end"]) != self.vocab_end_idx
+            not overlaps
+            or overlaps[0][1] != self.vocab_start_idx
+            or overlaps[-1][2] != self.vocab_end_idx
             or any(
-                int(selected[i + 1]["vocab_start"]) != int(selected[i]["vocab_end"])
-                for i in range(len(selected) - 1)
+                overlaps[i + 1][1] != overlaps[i][2] for i in range(len(overlaps) - 1)
             )
         ):
             raise ValueError(
@@ -2059,43 +2094,47 @@ class ParallelEngramEmbedding(nn.Module):
                 f"layer {layer_key} range [{self.vocab_start_idx}, {self.vocab_end_idx})"
             )
 
-        want_cuda_reg = (
-            _engram_shm_register_cuda()
-            and current_platform.is_cuda()
-            and len(selected) == 1
-        )
+        page_size = mmap.PAGESIZE
+        want_cuda_reg = _engram_shm_register_cuda() and current_platform.is_cuda()
         if want_cuda_reg:
             from cuda.bindings import runtime as cudart
 
             torch.cuda.init()
-            shard = selected[0]
-            rows = int(shard["vocab_end"]) - int(shard["vocab_start"])
-            assert rows == self.part_num_embeddings
 
-            def _map_and_reg(rel_file: str, exact_bytes: int) -> np.ndarray:
+            def _map_and_reg_slice(
+                rel_file: str, byte_offset: int, exact_bytes: int
+            ) -> tuple[np.ndarray, torch.Tensor, int]:
                 fpath = root / rel_file
                 fsize = fpath.stat().st_size
-                if fsize < exact_bytes:
+                if byte_offset + exact_bytes > fsize:
                     raise ValueError(
-                        f"Engram shm file {fpath} too small: {fsize} < {exact_bytes}"
+                        f"Engram shm file {fpath} too small: {fsize} < {byte_offset + exact_bytes}"
                     )
+                map_off = (byte_offset // page_size) * page_size
+                head_pad = byte_offset - map_off
+                raw_len = head_pad + exact_bytes
+                map_len = min(
+                    fsize - map_off,
+                    ((raw_len + page_size - 1) // page_size) * page_size,
+                )
                 with open(fpath, "r+b") as f:
                     mm = mmap.mmap(
                         f.fileno(),
-                        fsize,
+                        map_len,
                         flags=mmap.MAP_SHARED,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                        offset=map_off,
                     )
                 arr_full = np.frombuffer(mm, dtype=np.uint8)
                 ptr = int(arr_full.ctypes.data)
                 (err,) = cudart.cudaHostRegister(
-                    ptr, fsize, int(cudart.cudaHostRegisterMapped)
+                    ptr, map_len, int(cudart.cudaHostRegisterMapped)
                 )
                 if int(err) != 0:
                     del arr_full
                     mm.close()
                     raise RuntimeError(
-                        f"cudaHostRegister failed for {fpath} ({fsize} bytes): err={err}"
+                        f"cudaHostRegister failed for {fpath} (off={map_off}, len={map_len}): err={err}"
                     )
                 # Move GUP-pinned tmpfs pages out of Active/Inactive(anon) into
                 # Unevictable LRU so kswapd/direct-reclaim never wastes CPU
@@ -2104,7 +2143,7 @@ class ParallelEngramEmbedding(nn.Module):
                     libc = ctypes.CDLL("libc.so.6", use_errno=False)
                     libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
                     libc.mlock.restype = ctypes.c_int
-                    libc.mlock(ctypes.c_void_p(ptr), ctypes.c_size_t(fsize))
+                    libc.mlock(ctypes.c_void_p(ptr), ctypes.c_size_t(map_len))
                 except Exception:
                     pass
 
@@ -2120,41 +2159,111 @@ class ParallelEngramEmbedding(nn.Module):
 
                 weakref.finalize(arr_full, _unreg, mm, ptr)
                 self._shm_keepalive.append((mm, arr_full))
-                return arr_full[:exact_bytes]
+                base_cpu = torch.from_numpy(arr_full)
+                return arr_full[head_pad : head_pad + exact_bytes], base_cpu, head_pad
 
-            w_arr = _map_and_reg(shard["weight_file"], rows * self.row_bytes)
-            s_arr = _map_and_reg(shard["scale_file"], rows * scale_dim)
-            w_t = torch.from_numpy(w_arr).view(weight_dtype).view(rows, self.row_bytes)
-            s_t = torch.from_numpy(s_arr).view(torch.uint8).view(rows, scale_dim)
+            if len(overlaps) == 1 and overlaps[0][3] == 0:
+                shard, ov_start, ov_end, _ = overlaps[0]
+                rows = ov_end - ov_start
+                assert rows == self.part_num_embeddings
+                w_arr, _, _ = _map_and_reg_slice(
+                    shard["weight_file"], 0, rows * self.row_bytes
+                )
+                s_arr, _, _ = _map_and_reg_slice(
+                    shard["scale_file"], 0, rows * scale_dim
+                )
+                w_t = torch.from_numpy(w_arr).view(weight_dtype).view(rows, self.row_bytes)
+                s_t = torch.from_numpy(s_arr).view(torch.uint8).view(rows, scale_dim)
+                self._shm_preloaded = True
+                self._shm_cpu_only = False
+                return w_t, s_t
+
+            # Sub-sliced or multi-shard UVA registration: resolves UVA device
+            # views on the page-aligned registered base pointer outside graph
+            # capture, then slices to the exact row range.
+            multi: list[tuple[np.ndarray, np.ndarray, int]] = []
+            uva_views: list[tuple[torch.Tensor, torch.Tensor, int, int]] = []
+            w_ptrs: list[int] = []
+            s_ptrs: list[int] = []
+            row_ends: list[int] = []
+            running_rows = 0
+            for shard, ov_start, ov_end, local_row_off in overlaps:
+                rows = ov_end - ov_start
+                w_bytes = rows * self.row_bytes
+                s_bytes = rows * scale_dim
+                w_arr, w_base_cpu, w_pad = _map_and_reg_slice(
+                    shard["weight_file"], local_row_off * self.row_bytes, w_bytes
+                )
+                s_arr, s_base_cpu, s_pad = _map_and_reg_slice(
+                    shard["scale_file"], local_row_off * scale_dim, s_bytes
+                )
+                w_uva_base = get_accelerator_view_from_cpu_tensor(w_base_cpu)
+                s_uva_base = get_accelerator_view_from_cpu_tensor(s_base_cpu)
+                w_uva = (
+                    w_uva_base[w_pad : w_pad + w_bytes]
+                    .view(weight_dtype)
+                    .view(rows, self.row_bytes)
+                )
+                s_uva = (
+                    s_uva_base[s_pad : s_pad + s_bytes]
+                    .view(torch.uint8)
+                    .view(rows, scale_dim)
+                )
+                multi.append((w_arr, s_arr, rows))
+                uva_views.append((w_uva, s_uva, ov_start, ov_end))
+                w_ptrs.append(int(w_arr.ctypes.data))
+                s_ptrs.append(int(s_arr.ctypes.data))
+                running_rows += rows
+                row_ends.append(running_rows)
+            assert running_rows == self.part_num_embeddings
+            n = len(multi)
+            self._shm_multi_shards = multi
+            self._shm_uva_views = uva_views
+            self._shm_w_ptrs = (ctypes.c_void_p * n)(*w_ptrs)
+            self._shm_s_ptrs = (ctypes.c_void_p * n)(*s_ptrs)
+            self._shm_row_ends = (ctypes.c_int64 * n)(*row_ends)
             self._shm_preloaded = True
             self._shm_cpu_only = False
-            return w_t, s_t
+            return (
+                torch.empty((0, self.row_bytes), dtype=weight_dtype, device="cpu"),
+                torch.empty((0, scale_dim), dtype=torch.uint8, device="cpu"),
+            )
 
         # CPU-only MAP_SHARED PROT_READ path (zero CUDA registration conflict).
-        def _map_ro(rel_file: str, exact_bytes: int) -> np.ndarray:
+        def _map_ro_slice(
+            rel_file: str, byte_offset: int, exact_bytes: int
+        ) -> np.ndarray:
             fpath = root / rel_file
             fsize = fpath.stat().st_size
-            if fsize < exact_bytes:
+            if byte_offset + exact_bytes > fsize:
                 raise ValueError(
-                    f"Engram shm file {fpath} too small: {fsize} < {exact_bytes}"
+                    f"Engram shm file {fpath} too small: {fsize} < {byte_offset + exact_bytes}"
                 )
+            map_off = (byte_offset // page_size) * page_size
+            head_pad = byte_offset - map_off
+            raw_len = head_pad + exact_bytes
+            map_len = min(
+                fsize - map_off,
+                ((raw_len + page_size - 1) // page_size) * page_size,
+            )
             with open(fpath, "rb") as f:
                 mm = mmap.mmap(
                     f.fileno(),
-                    fsize,
+                    map_len,
                     flags=mmap.MAP_SHARED,
                     prot=mmap.PROT_READ,
+                    offset=map_off,
                 )
             arr_full = np.frombuffer(mm, dtype=np.uint8)
             self._shm_keepalive.append((mm, arr_full))
-            return arr_full[:exact_bytes]
+            return arr_full[head_pad : head_pad + exact_bytes]
 
-        if len(selected) == 1:
-            shard = selected[0]
-            rows = int(shard["vocab_end"]) - int(shard["vocab_start"])
+        if len(overlaps) == 1 and overlaps[0][3] == 0:
+            shard, ov_start, ov_end, _ = overlaps[0]
+            rows = ov_end - ov_start
             assert rows == self.part_num_embeddings
-            w_arr = _map_ro(shard["weight_file"], rows * self.row_bytes)
-            s_arr = _map_ro(shard["scale_file"], rows * scale_dim)
+            w_arr = _map_ro_slice(shard["weight_file"], 0, rows * self.row_bytes)
+            s_arr = _map_ro_slice(shard["scale_file"], 0, rows * scale_dim)
             w_t = torch.from_numpy(w_arr).view(weight_dtype).view(rows, self.row_bytes)
             s_t = torch.from_numpy(s_arr).view(torch.uint8).view(rows, scale_dim)
             self._shm_preloaded = True
@@ -2166,10 +2275,16 @@ class ParallelEngramEmbedding(nn.Module):
         s_ptrs: list[int] = []
         row_ends: list[int] = []
         running_rows = 0
-        for shard in selected:
-            rows = int(shard["vocab_end"]) - int(shard["vocab_start"])
-            w_arr = _map_ro(shard["weight_file"], rows * self.row_bytes)
-            s_arr = _map_ro(shard["scale_file"], rows * scale_dim)
+        for shard, ov_start, ov_end, local_row_off in overlaps:
+            rows = ov_end - ov_start
+            w_arr = _map_ro_slice(
+                shard["weight_file"],
+                local_row_off * self.row_bytes,
+                rows * self.row_bytes,
+            )
+            s_arr = _map_ro_slice(
+                shard["scale_file"], local_row_off * scale_dim, rows * scale_dim
+            )
             multi.append((w_arr, s_arr, rows))
             w_ptrs.append(int(w_arr.ctypes.data))
             s_ptrs.append(int(s_arr.ctypes.data))
@@ -2583,8 +2698,73 @@ class ParallelEngramEmbedding(nn.Module):
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
             return
+        if self.local_valid_heads == 0 or self.part_num_embeddings == 0:
+            out.zero_()
+            return
         if out.dtype == torch.bfloat16 and self.should_use_cpu_prefetch(indices.shape[0]):
             self._cpu_lookup_sync(indices, out)
+            return
+        uva_views = getattr(self, "_shm_uva_views", None)
+        if uva_views is not None:
+            ids_stride_t, ids_stride_h = indices.stride()
+            if background:
+                pref_sms = _engram_prefetch_sms()
+                max_grid = (
+                    min(self._num_sms, pref_sms)
+                    if pref_sms > 0
+                    else max(1, self._num_sms // 2)
+                )
+            else:
+                max_grid = self._num_sms
+            block_r = 128 if rows >= 128 * max_grid else 16
+            packed = out.dtype == torch.uint8
+            grid = min(triton.cdiv(rows, block_r), max_grid)
+            software_fp8 = (
+                not self.packed_fp4
+                and not current_platform.has_device_capability(89)
+            )
+            multi_uva = len(uva_views) > 1
+            if multi_uva:
+                out.zero_()
+            for w_u, s_u, v_start, v_end in uva_views:
+                w_stride_r = w_u.stride(0) * w_u.element_size()
+                s_stride_r = s_u.stride(0) * s_u.element_size()
+                wide = (
+                    packed
+                    and self.dim // self.block_size % 8 == 0
+                    and (out.stride(0) | out.data_ptr()) % 8 == 0
+                    and (w_stride_r | s_stride_r) % 8 == 0
+                )
+                w_arg = w_u.view(torch.uint8) if software_fp8 else w_u
+                _engram_lookup_kernel[(grid,)](
+                    w_arg,
+                    s_u,
+                    indices,
+                    indices,
+                    out,
+                    v_start,
+                    v_end,
+                    rows,
+                    ids_stride_t,
+                    ids_stride_h,
+                    HEAD_START=self.head_start,
+                    LOCAL_HEADS=self.part_n_hash_cols,
+                    TOTAL_HEADS=self.n_hash_cols,
+                    DIM=self.dim,
+                    QUANT_BLOCK=self.block_size,
+                    BLOCK_R=block_r,
+                    GRID=grid,
+                    SORTED=False,
+                    PACKED=packed,
+                    OUT_STRIDE=out.stride(0),
+                    PEER_ROWS=0,
+                    WORD=tl.uint64 if wide else tl.uint8,
+                    PACKED_FP4=self.packed_fp4,
+                    SOFTWARE_FP8=software_fp8,
+                    W_STRIDE_R=w_stride_r,
+                    S_STRIDE_R=s_stride_r,
+                    STORE_OWNED_ONLY=multi_uva,
+                )
             return
         weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
@@ -2680,7 +2860,27 @@ class ParallelEngramEmbedding(nn.Module):
         if self.dp_size > 1:
             out = _gather_engram_rows(out, num_tokens)
         if self.tp_size > 1:
-            out = tensor_model_parallel_all_gather(out, dim=1)
+            fast = None
+            if self.tp_size == 2:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    try_tp_dma_all_gather_raw,
+                    try_tp_engram_all_gather,
+                )
+
+                fast = try_tp_engram_all_gather(out)
+                if fast is None and out.shape[0] >= 512:
+                    gathered = try_tp_dma_all_gather_raw(out)
+                    if gathered is not None:
+                        fast = (
+                            gathered.view(
+                                self.tp_size, out.shape[0], out.shape[1], out.shape[2]
+                            )
+                            .transpose(0, 1)
+                            .reshape(
+                                out.shape[0], self.tp_size * out.shape[1], out.shape[2]
+                            )
+                        )
+            out = fast if fast is not None else tensor_model_parallel_all_gather(out, dim=1)
         return out[:, : self.n_hash_cols]
 
 
@@ -2971,8 +3171,25 @@ def _gather_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tensor:
     assert dp_group is not None
     slot, remainder = divmod(staged.shape[0], dp_group.world_size)
     assert remainder == 0 and 0 <= num_tokens <= slot
-    gathered = dp_group.all_gather(staged, dim=0)
     local_heads, dim = staged.shape[1:]
+    if (
+        staged.is_cuda
+        and dp_group.world_size > 1
+        and os.environ.get("VLLM_DSV41_ENGRAM_DP_A2A", "1") == "1"
+    ):
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+            try_dp_engram_all_to_all,
+        )
+
+        recv = try_dp_engram_all_to_all(staged, slot)
+        if recv is not None:
+            return (
+                recv.view(dp_group.world_size, slot, local_heads, dim)[:, :num_tokens]
+                .transpose(0, 1)
+                .reshape(num_tokens, dp_group.world_size * local_heads, dim)
+                .contiguous()
+            )
+    gathered = dp_group.all_gather(staged, dim=0)
     rows = staged.new_empty((num_tokens, dp_group.world_size * local_heads, dim))
     _engram_select_rows(
         gathered,
@@ -3270,6 +3487,8 @@ class Engram(nn.Module):
         self._prefetch_start = torch.cuda.Event()
         self._prefetch_done = torch.cuda.Event()
         self._pending_cpu_task: _AsyncPrefetchTask | None = None
+        self._prefetched_dp_recv: torch.Tensor | None = None
+        self._prefetched_dp_slot: int = 0
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
@@ -3291,6 +3510,8 @@ class Engram(nn.Module):
             num_tokens = int(dp.num_tokens_across_dp_cpu.max())
         current = stream = torch.cuda.current_stream()
         self._pending_cpu_task = None
+        self._prefetched_dp_recv = None
+        self._prefetched_dp_slot = 0
         if self.embed_tokens.should_use_cpu_prefetch(hash_ids.shape[0]):
             assert (
                 self._prefetch_stream is not None
@@ -3319,6 +3540,26 @@ class Engram(nn.Module):
                 hash_ids.record_stream(stream)
             with torch.cuda.stream(stream):
                 self.embed_tokens.lookup(hash_ids, rows, background=True)
+                # Wave 38: Overlap Copy-Engine DP AllToAll right behind lookup on
+                # _prefetch_stream (zero SMs used -> 0ms exposed on main stream!).
+                if (
+                    self.embed_tokens.dp_size > 1
+                    and not torch.cuda.is_current_stream_capturing()
+                    and os.environ.get("VLLM_DSV41_ENGRAM_DP_A2A", "1") == "1"
+                    and os.environ.get("VLLM_DSV41_ENGRAM_ASYNC_A2A", "1") == "1"
+                ):
+                    slot = engram_gathered_num_tokens()
+                    if slot >= 256 and rows.shape[0] == self.embed_tokens.dp_size * slot:
+                        from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                            dp_engram_ce_a2a_ready,
+                            try_dp_engram_all_to_all,
+                        )
+
+                        if dp_engram_ce_a2a_ready():
+                            recv = try_dp_engram_all_to_all(rows, slot)
+                            if recv is not None:
+                                self._prefetched_dp_recv = recv
+                                self._prefetched_dp_slot = slot
         assert self._prefetch_done is not None
         self._prefetch_done.record(stream)
 
@@ -3333,6 +3574,19 @@ class Engram(nn.Module):
     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
         if self._prefetch_done is not None:
             self._finish_prefetch(self._prefetch_done)
+        if self._prefetched_dp_recv is not None:
+            recv = self._prefetched_dp_recv
+            slot = self._prefetched_dp_slot
+            self._prefetched_dp_recv = None
+            self._prefetched_dp_slot = 0
+            dp_size = self.embed_tokens.dp_size
+            local_heads, dim = recv.shape[1:]
+            return (
+                recv.view(dp_size, slot, local_heads, dim)[:, :num_tokens]
+                .transpose(0, 1)
+                .reshape(num_tokens, dp_size * local_heads, dim)
+                .contiguous()
+            )
         if self.embed_tokens.dp_size > 1:
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
@@ -3361,8 +3615,16 @@ class Engram(nn.Module):
         if self.use_sequence_parallel:
             tp_size = self.embed_tokens.tp_size
             num_tokens, local_heads, dim = rows.shape
-            gathered = tensor_model_parallel_all_gather(rows, dim=0)
             chunk = (num_tokens + tp_size - 1) // tp_size
+            if tp_size == 2 and rows.is_cuda:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives import (
+                    try_tp_engram_sp_all_to_all,
+                )
+
+                fast_sp = try_tp_engram_sp_all_to_all(rows, chunk)
+                if fast_sp is not None:
+                    return fast_sp[:, : self.embed_tokens.n_hash_cols]
+            gathered = tensor_model_parallel_all_gather(rows, dim=0)
             out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))
             _engram_select_rows(
                 gathered,

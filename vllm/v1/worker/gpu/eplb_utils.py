@@ -36,6 +36,21 @@ def draft_model_supports_eplb(
     """Return whether a draft MoE model should register with EPLB."""
     if draft_moe_model is None:
         return False
+    moe_layers = getattr(draft_moe_model, "moe_mlp_layers", None)
+    if moe_layers and all(
+        getattr(m, "disable_ep", False)
+        or not getattr(
+            getattr(
+                getattr(getattr(m, "experts", None), "moe_config", None),
+                "moe_parallel_config",
+                None,
+            ),
+            "enable_eplb",
+            True,
+        )
+        for m in moe_layers
+    ):
+        return False
     if speculative_config is None or speculative_config.draft_model_config is None:
         return False
     if not getattr(speculative_config, "draft_enable_eplb", True):

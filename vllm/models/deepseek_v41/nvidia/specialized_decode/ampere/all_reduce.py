@@ -118,8 +118,10 @@ from .mhc import (
 VEC = 8
 FRAGMENT_BYTES = 16
 # The most rows a call takes: decode steps of up to 32 requests with five
-# drafts each (B32 x 6 = 192 rows).
+# Default max rows for decode (B32 x 6 = 192); env override allows up to 384
+# for 192-concurrency DP3/EP6 (64 reqs/DP x 6 = 384).
 MAX_ROWS = 192
+HARD_MAX_ROWS = 384
 
 
 def _asm(result, operands, text, constraints, side_effects, loc, ip):
@@ -1805,6 +1807,397 @@ class RingAllReducePostCollapse(RingAllReduce):
             row += ctas
 
 
+_AR_SENT_I8 = 0x80808080
+
+
+@cute.jit
+def _ar_poll_i8_no_reset(address: Int64, words: cute.Tensor):
+    s = Uint32(_AR_SENT_I8)
+    fragment = load_fragment(address, volatile=True)
+    for i in cutlass.range_constexpr(4):
+        words[i] = fragment[i]
+    dirty = (words[0] == s) | (words[1] == s) | (words[2] == s) | (words[3] == s)
+    while dirty:
+        fragment = load_fragment(address, volatile=True)
+        for i in cutlass.range_constexpr(4):
+            words[i] = fragment[i]
+        dirty = (words[0] == s) | (words[1] == s) | (words[2] == s) | (words[3] == s)
+
+
+@cute.jit
+def _ar_pack_i8x4(
+    a: Float32, b: Float32, c: Float32, d: Float32, inv_scale: Float32
+) -> Uint32:
+    def q1(v: Float32) -> Uint32:
+        x = v * inv_scale
+        x = Float32(127.0) if x > Float32(127.0) else x
+        x = Float32(-127.0) if x < Float32(-127.0) else x
+        r = Int32(x + Float32(0.5)) if x >= Float32(0.0) else Int32(x - Float32(0.5))
+        return Uint32(r & Int32(0xFF))
+
+    return (
+        q1(a)
+        | (q1(b) << Uint32(8))
+        | (q1(c) << Uint32(16))
+        | (q1(d) << Uint32(24))
+    )
+
+
+@cute.jit
+def _ar_unpack_i8x4(w: Uint32, scale: Float32):
+    def u1(shift: Int32) -> Float32:
+        s = (Int32(w) << shift) >> Int32(24)
+        return Float32(s) * scale
+
+    return (u1(Int32(24)), u1(Int32(16)), u1(Int32(8)), u1(Int32(0)))
+
+
+class RingInt8AllReducePostCollapse:
+    """TP=2 (world==2) Block-32 INT8 Push-Ring Lamport AllReduce fused with
+    `PostCollapse` for medium/large draft batches (`rows >= 64`, e.g. DSpark
+    M=80..320). Cuts PCIe P2P payload by 1.88x (0.531x bytes vs BF16)."""
+
+    def __init__(
+        self,
+        hidden: int,
+        world: int,
+        capacity: int,
+        write_aux: bool,
+        slot_base: int = 0,
+    ):
+        assert world == 2
+        assert hidden % 64 == 0 and (hidden // 64) % 8 == 0
+        self.hidden = hidden
+        self.world = world
+        self.capacity = capacity
+        self.slot_base = slot_base
+        self.fragments = hidden // VEC
+        self.half_frags = self.fragments // 2
+        self.data_frags = (hidden // 2) // 16
+        self.num_groups = (hidden // 2) // 32
+        self.scale_frags = self.num_groups // 8
+        self.total_frags = self.data_frags + self.scale_frags
+        self.hops = 2
+        self.collapse = PostCollapse(hidden, has_post=True, write_aux=write_aux)
+
+    def mailbox_bytes(self) -> int:
+        return (
+            LAMPORT_GENERATIONS
+            * self.hops
+            * self.capacity
+            * self.total_frags
+            * FRAGMENT_BYTES
+        )
+
+    @cute.jit
+    def ring_slot(
+        self, generation: Int32, hop: Int32, row: Int32, fragment: Int32
+    ) -> Int64:
+        return self.slot_base + (
+            ((Int64(generation) * self.hops + hop) * self.capacity + row)
+            * self.total_frags
+            + fragment
+        ) * FRAGMENT_BYTES
+
+    @cute.jit
+    def __call__(
+        self,
+        x: Int64,
+        peers: Int64,
+        generations: Int64,
+        rank: Int32,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        rows: Int32,
+        ctas: Int32,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        @cute.struct
+        class Storage:
+            sums: cute.struct.MemRange[Float32, self.collapse.warps]
+            row_buf: cute.struct.MemRange[Uint32, self.fragments * 4]
+            scales: cute.struct.MemRange[Float32, self.num_groups]
+            sfrags: cute.struct.MemRange[Uint32, self.scale_frags * 4]
+
+        self.kernel(
+            x,
+            peers,
+            generations,
+            rank,
+            residual,
+            post,
+            comb,
+            pre,
+            pre_stride,
+            weight,
+            residual_out,
+            layer_input,
+            aux,
+            rows,
+            eps,
+            Storage,
+        ).launch(grid=(ctas, 1, 1), block=[self.fragments, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: Int64,
+        peers: Int64,
+        generations: Int64,
+        rank: Int32,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        rows: Int32,
+        eps: Float32,
+        Storage: cutlass.Constexpr,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        ctas, _, _ = cute.arch.grid_dim()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
+        sRow = storage.row_buf.get_tensor(cute.make_layout(self.fragments * 4))
+        sScales = storage.scales.get_tensor(cute.make_layout(self.num_groups))
+        sSfrags = storage.sfrags.get_tensor(cute.make_layout(self.scale_frags * 4))
+
+        local = load_u64(peers + Int64(rank) * 8)
+        other_rank = Int32(1) - rank
+        next_peer = load_u64(peers + Int64(other_rank) * 8)
+        sent = Uint32(_AR_SENT_I8)
+        DF = self.data_frags
+        SF = self.scale_frags
+        TF = self.total_frags
+        HF = self.half_frags
+
+        in_w = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
+        cur_f = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+
+        while row < rows:
+            generation_address = generations + Int64(row) * 4
+            generation = load_s32(generation_address)
+            partial = load_fragment(
+                x + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
+            )
+            for i in cutlass.range_constexpr(4):
+                sRow[tid * 4 + i] = partial[i]
+            cute.arch.barrier()
+
+            # Hop 0 (RS): quantize other_rank's half and push INT8 to peer
+            if tid < DF:
+                base0 = (other_rank * HF + tid * 2) * 4
+                f0 = unpack([sRow[base0 + i] for i in range(4)])
+                f1 = unpack([sRow[base0 + 4 + i] for i in range(4)])
+                amax = Float32(0.0)
+                for i in cutlass.range_constexpr(8):
+                    v0 = f0[i]
+                    v1 = f1[i]
+                    cur_f[i] = v0
+                    cur_f[8 + i] = v1
+                    av0 = v0 if v0 >= Float32(0.0) else -v0
+                    av1 = v1 if v1 >= Float32(0.0) else -v1
+                    amax = av0 if av0 > amax else amax
+                    amax = av1 if av1 > amax else amax
+                peer_amax = cute.arch.shuffle_sync_bfly(amax, offset=1)
+                g_amax = peer_amax if peer_amax > amax else amax
+                sc_raw = g_amax * Float32(1.0 / 127.0)
+                sc = sc_raw if sc_raw > Float32(1e-12) else Float32(1e-12)
+                sc_q = unpack([pack_bf16x2(sc, sc), Uint32(0), Uint32(0), Uint32(0)])[0]
+                inv_sc = Float32(1.0) / sc_q
+                q0 = _ar_pack_i8x4(cur_f[0], cur_f[1], cur_f[2], cur_f[3], inv_sc)
+                q1 = _ar_pack_i8x4(cur_f[4], cur_f[5], cur_f[6], cur_f[7], inv_sc)
+                q2 = _ar_pack_i8x4(cur_f[8], cur_f[9], cur_f[10], cur_f[11], inv_sc)
+                q3 = _ar_pack_i8x4(cur_f[12], cur_f[13], cur_f[14], cur_f[15], inv_sc)
+                store_fragment_ring(
+                    next_peer + self.ring_slot(generation, Int32(0), row, tid),
+                    [q0, q1, q2, q3],
+                )
+                if (tid & 1) == 0:
+                    sScales[tid >> 1] = sc_q
+            cute.arch.barrier()
+            if tid < SF:
+                gbase = tid * 8
+                w0 = pack_bf16x2(sScales[gbase + 0], sScales[gbase + 1])
+                w1 = pack_bf16x2(sScales[gbase + 2], sScales[gbase + 3])
+                w2 = pack_bf16x2(sScales[gbase + 4], sScales[gbase + 5])
+                w3 = pack_bf16x2(sScales[gbase + 6], sScales[gbase + 7])
+                store_fragment_ring(
+                    next_peer + self.ring_slot(generation, Int32(0), row, DF + tid),
+                    [w0, w1, w2, w3],
+                )
+
+            # Overlap Hop 0 PCIe flight with local residual/mix loads
+            loaded = self.collapse.load_row(
+                residual, post, comb, pre, pre_stride, weight, row, tid
+            )
+
+            # Poll Hop 0 (RS)
+            if tid < SF:
+                _ar_poll_i8_no_reset(
+                    local + self.ring_slot(generation, Int32(0), row, DF + tid),
+                    in_w,
+                )
+                for k in cutlass.range_constexpr(4):
+                    sSfrags[tid * 4 + k] = in_w[k]
+            if tid < DF:
+                _ar_poll_i8_no_reset(
+                    local + self.ring_slot(generation, Int32(0), row, tid), in_w
+                )
+            cute.arch.barrier()
+
+            # Reduce own half + Hop 1 (AG) quantize & push INT8 to peer
+            if tid < DF:
+                grp = tid >> 1
+                sfrag_idx = grp >> 3
+                lane_in_frag = grp & 7
+                sw = sSfrags[sfrag_idx * 4 + (lane_in_frag >> 1)]
+                in_sc_pair = unpack([sw, Uint32(0), Uint32(0), Uint32(0)])
+                in_sc = (
+                    in_sc_pair[0] if (lane_in_frag & 1) == 0 else in_sc_pair[1]
+                )
+                d0 = _ar_unpack_i8x4(in_w[0], in_sc)
+                d1 = _ar_unpack_i8x4(in_w[1], in_sc)
+                d2 = _ar_unpack_i8x4(in_w[2], in_sc)
+                d3 = _ar_unpack_i8x4(in_w[3], in_sc)
+
+                own_base = (rank * HF + tid * 2) * 4
+                lf0 = unpack([sRow[own_base + i] for i in range(4)])
+                lf1 = unpack([sRow[own_base + 4 + i] for i in range(4)])
+                amax = Float32(0.0)
+                for i in cutlass.range_constexpr(4):
+                    s0 = d0[i] + lf0[i]
+                    s1 = d1[i] + lf0[4 + i]
+                    s2 = d2[i] + lf1[i]
+                    s3 = d3[i] + lf1[4 + i]
+                    cur_f[0 + i] = s0
+                    cur_f[4 + i] = s1
+                    cur_f[8 + i] = s2
+                    cur_f[12 + i] = s3
+                    a0 = s0 if s0 >= Float32(0.0) else -s0
+                    a1 = s1 if s1 >= Float32(0.0) else -s1
+                    a2 = s2 if s2 >= Float32(0.0) else -s2
+                    a3 = s3 if s3 >= Float32(0.0) else -s3
+                    amax = a0 if a0 > amax else amax
+                    amax = a1 if a1 > amax else amax
+                    amax = a2 if a2 > amax else amax
+                    amax = a3 if a3 > amax else amax
+
+                peer_amax = cute.arch.shuffle_sync_bfly(amax, offset=1)
+                g_amax = peer_amax if peer_amax > amax else amax
+                sc_raw = g_amax * Float32(1.0 / 127.0)
+                sc = sc_raw if sc_raw > Float32(1e-12) else Float32(1e-12)
+                sc_q = unpack([pack_bf16x2(sc, sc), Uint32(0), Uint32(0), Uint32(0)])[0]
+                inv_sc = Float32(1.0) / sc_q
+                q0 = _ar_pack_i8x4(cur_f[0], cur_f[1], cur_f[2], cur_f[3], inv_sc)
+                q1 = _ar_pack_i8x4(cur_f[4], cur_f[5], cur_f[6], cur_f[7], inv_sc)
+                q2 = _ar_pack_i8x4(cur_f[8], cur_f[9], cur_f[10], cur_f[11], inv_sc)
+                q3 = _ar_pack_i8x4(cur_f[12], cur_f[13], cur_f[14], cur_f[15], inv_sc)
+                store_fragment_ring(
+                    next_peer + self.ring_slot(generation, Int32(1), row, tid),
+                    [q0, q1, q2, q3],
+                )
+                if (tid & 1) == 0:
+                    sScales[tid >> 1] = sc_q
+                # Reconstruct own half from the exact same INT8 bits sent to peer so
+                # both TP ranks produce bitwise-identical BF16 results!
+                o0 = _ar_unpack_i8x4(q0, sc_q)
+                o1 = _ar_unpack_i8x4(q1, sc_q)
+                o2 = _ar_unpack_i8x4(q2, sc_q)
+                o3 = _ar_unpack_i8x4(q3, sc_q)
+                sRow[own_base + 0] = pack_bf16x2(o0[0], o0[1])
+                sRow[own_base + 1] = pack_bf16x2(o0[2], o0[3])
+                sRow[own_base + 2] = pack_bf16x2(o1[0], o1[1])
+                sRow[own_base + 3] = pack_bf16x2(o1[2], o1[3])
+                sRow[own_base + 4] = pack_bf16x2(o2[0], o2[1])
+                sRow[own_base + 5] = pack_bf16x2(o2[2], o2[3])
+                sRow[own_base + 6] = pack_bf16x2(o3[0], o3[1])
+                sRow[own_base + 7] = pack_bf16x2(o3[2], o3[3])
+            cute.arch.barrier()
+
+            # Push Hop 1 scales + Poll Hop 1 (AG)
+            if tid < SF:
+                gbase = tid * 8
+                w0 = pack_bf16x2(sScales[gbase + 0], sScales[gbase + 1])
+                w1 = pack_bf16x2(sScales[gbase + 2], sScales[gbase + 3])
+                w2 = pack_bf16x2(sScales[gbase + 4], sScales[gbase + 5])
+                w3 = pack_bf16x2(sScales[gbase + 6], sScales[gbase + 7])
+                store_fragment_ring(
+                    next_peer + self.ring_slot(generation, Int32(1), row, DF + tid),
+                    [w0, w1, w2, w3],
+                )
+                _ar_poll_i8_no_reset(
+                    local + self.ring_slot(generation, Int32(1), row, DF + tid),
+                    in_w,
+                )
+                for k in cutlass.range_constexpr(4):
+                    sSfrags[tid * 4 + k] = in_w[k]
+            if tid < DF:
+                _ar_poll_i8_no_reset(
+                    local + self.ring_slot(generation, Int32(1), row, tid), in_w
+                )
+            cute.arch.barrier()
+
+            if tid < DF:
+                grp = tid >> 1
+                sfrag_idx = grp >> 3
+                lane_in_frag = grp & 7
+                sw = sSfrags[sfrag_idx * 4 + (lane_in_frag >> 1)]
+                in_sc_pair = unpack([sw, Uint32(0), Uint32(0), Uint32(0)])
+                in_sc = (
+                    in_sc_pair[0] if (lane_in_frag & 1) == 0 else in_sc_pair[1]
+                )
+                d0 = _ar_unpack_i8x4(in_w[0], in_sc)
+                d1 = _ar_unpack_i8x4(in_w[1], in_sc)
+                d2 = _ar_unpack_i8x4(in_w[2], in_sc)
+                d3 = _ar_unpack_i8x4(in_w[3], in_sc)
+                other_base = (other_rank * HF + tid * 2) * 4
+                sRow[other_base + 0] = pack_bf16x2(d0[0], d0[1])
+                sRow[other_base + 1] = pack_bf16x2(d0[2], d0[3])
+                sRow[other_base + 2] = pack_bf16x2(d1[0], d1[1])
+                sRow[other_base + 3] = pack_bf16x2(d1[2], d1[3])
+                sRow[other_base + 4] = pack_bf16x2(d2[0], d2[1])
+                sRow[other_base + 5] = pack_bf16x2(d2[2], d2[3])
+                sRow[other_base + 6] = pack_bf16x2(d3[0], d3[1])
+                sRow[other_base + 7] = pack_bf16x2(d3[2], d3[3])
+            cute.arch.barrier()
+
+            xs = unpack([sRow[tid * 4 + i] for i in range(4)])
+            self.collapse.finish_row(
+                xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
+            )
+            if tid < TF:
+                store_fragment_ring(
+                    local + self.ring_slot(generation, Int32(0), row, tid),
+                    [sent] * 4,
+                )
+                store_fragment_ring(
+                    local + self.ring_slot(generation, Int32(1), row, tid),
+                    [sent] * 4,
+                )
+            cute.arch.barrier()
+            if tid == 0:
+                store_u32(
+                    generation_address,
+                    Uint32((generation + 1) % LAMPORT_GENERATIONS),
+                )
+            row += ctas
+
+
 class RingAllReduceFinalizePostCollapse(RingAllReducePostCollapse):
     """`RingAllReducePostCollapse` fused with MoE top-k weighting/sum and
     shared-expert add in one CTA (`rows >= ring_min_rows`, e.g. `16..192`)."""
@@ -2864,6 +3257,33 @@ def _oneshot_finalize_kernel(
 
 
 @cache
+def _ring_i8_collapse_kernel(
+    device_index: int,
+    hidden: int,
+    world: int,
+    capacity: int,
+    write_aux: bool,
+    slot_base: int,
+):
+    """`RingInt8AllReducePostCollapse` compiled for a device and variant."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            RingInt8AllReducePostCollapse(
+                hidden, world, capacity, write_aux, slot_base
+            ),
+            *(Int64(0),) * 3,
+            Int32(0),
+            *(Int64(0),) * 4,
+            Int32(4),
+            *(Int64(0),) * 4,
+            Int32(1),
+            Int32(1),
+            Float32(1e-6),
+            make_fake_stream(),
+        )
+
+
+@cache
 def _oneshot_collapse_kernel(
     device_index: int,
     hidden: int,
@@ -3047,10 +3467,10 @@ def ampere_peer_topology() -> str | None:
 def default_ampere_ar_capacity(topology: str) -> int:
     """Default max rows for `AmpereAllReduce`: full `MAX_ROWS` (192) on both
     NVLink (TwoShot) and PCIe Gen4 x16 (3-regime OneShot -> TwoShot -> Ring).
-    Overridable via `VLLM_DSV41_AMPERE_AR_MAX_ROWS`."""
+    Overridable via `VLLM_DSV41_AMPERE_AR_MAX_ROWS` (up to `HARD_MAX_ROWS`)."""
     raw = os.environ.get("VLLM_DSV41_AMPERE_AR_MAX_ROWS", "").strip()
     if raw:
-        return max(1, min(MAX_ROWS, int(raw)))
+        return max(1, min(HARD_MAX_ROWS, int(raw)))
     return MAX_ROWS
 
 
@@ -3313,26 +3733,68 @@ class AmpereAllReduce:
                                 ks_val,
                             )
                         )
-        nbytes = two_shot_bytes + oneshot_bytes + ring_bytes + hdb_bytes
+        ring_i8_base = hdb_base + hdb_bytes
+        tp2_i8_enabled = (
+            self.world == 2
+            and self.ring_min_rows > 0
+            and hidden % 64 == 0
+            and (hidden // 64) % 8 == 0
+            and os.environ.get("VLLM_DSV41_TP2_AR_INT8", "0") == "1"
+        )
+        self.ring_i8_min_rows = (
+            int(os.environ.get("VLLM_DSV41_TP2_AR_INT8_MIN_ROWS", "64"))
+            if tp2_i8_enabled
+            else 0
+        )
+        if self.ring_i8_min_rows > 0:
+            self.ring_i8_collapse_kernels = [
+                _ring_i8_collapse_kernel(
+                    device.index,
+                    hidden,
+                    self.world,
+                    capacity,
+                    write_aux,
+                    ring_i8_base,
+                )
+                for write_aux in (False, True)
+            ]
+            ring_i8_bytes = RingInt8AllReducePostCollapse(
+                hidden, self.world, capacity, False, ring_i8_base
+            ).mailbox_bytes()
+        else:
+            self.ring_i8_collapse_kernels = []
+            ring_i8_bytes = 0
+        nbytes = two_shot_bytes + oneshot_bytes + ring_bytes + hdb_bytes + ring_i8_bytes
         self.mailbox = symm_mem.empty(nbytes // 2, dtype=torch.bfloat16, device=device)
         handle = symm_mem.rendezvous(self.mailbox, group)
         self.peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
         # Every slot starts as the sentinel, BF16 negative zero.
         self.mailbox.view(torch.int16).fill_(-32768)
+        if ring_i8_bytes > 0:
+            self.mailbox.view(torch.uint8)[
+                ring_i8_base : ring_i8_base + ring_i8_bytes
+            ].fill_(0x80)
         ring_gen_len = capacity if self.ring_min_rows > 0 else 0
         hdb_gen_len = self.hdb_capacity if self.hdb_min_rows > 0 else 0
+        ring_i8_gen_len = capacity if self.ring_i8_min_rows > 0 else 0
         self.generations_all = torch.zeros(
-            two_shot_capacity + self.oneshot_capacity + ring_gen_len + hdb_gen_len,
+            two_shot_capacity
+            + self.oneshot_capacity
+            + ring_gen_len
+            + hdb_gen_len
+            + ring_i8_gen_len,
             dtype=torch.int32,
             device=device,
         )
         o1 = two_shot_capacity
         o2 = o1 + self.oneshot_capacity
         o3 = o2 + ring_gen_len
+        o4 = o3 + hdb_gen_len
         self.generations = self.generations_all[:o1]
         self.oneshot_generations = self.generations_all[o1:o2]
         self.ring_generations = self.generations_all[o2:o3]
-        self.hdb_generations = self.generations_all[o3:]
+        self.hdb_generations = self.generations_all[o3:o4]
+        self.ring_i8_generations = self.generations_all[o4:]
         torch.accelerator.synchronize()
         dist.barrier(group=group)
 
@@ -3413,6 +3875,9 @@ class AmpereAllReduce:
         if rows <= self.oneshot_capacity:
             kern = self.oneshot_collapse_kernels[int(write_aux)]
             gens = self.oneshot_generations
+        elif self.ring_i8_min_rows > 0 and rows >= self.ring_i8_min_rows:
+            kern = self.ring_i8_collapse_kernels[int(write_aux)]
+            gens = self.ring_i8_generations
         elif self.ring_min_rows > 0 and rows >= self.ring_min_rows:
             kern = self.ring_collapse_kernels[int(write_aux)]
             gens = self.ring_generations

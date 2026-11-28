@@ -27,7 +27,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _K, _NI = 5120, 2304
-_NI_SUPPORTED = (2304, 576)
+_NI_SUPPORTED = (2304, 1152, 576)
 _OPS = None
 _LOAD_ERROR: str | None = None
 _SCALE_OK: dict[int | tuple[int, int], bool] = {}
@@ -39,8 +39,9 @@ _OPS_R2 = None
 _OPS_R2_FAILED = False
 _SYNC: dict[tuple, torch.Tensor] = {}
 _SYNC_CAPTURE: dict[str, torch.Tensor] = {}
-_SYNC_SIZE = 65536  # 128 w2 tile counters + w13 (block, tile pair) counters (M*topk <= 1816)
+_SYNC_SIZE = 131072  # 128 w2 tile counters + w13 (block, tile pair) counters (supports M<=384 NI=2304 topk=6)
 _LOGGED2 = False
+_LOGGED_HYBRID = False
 _FGTA_CNT: dict[tuple, torch.Tensor] = {}
 _FGTA_CNT_CAPTURE: dict[str, torch.Tensor] = {}
 _FGTA_SENT: dict[tuple, torch.Tensor] = {}
@@ -183,6 +184,74 @@ def _tp4_w2_cfg(M: int) -> int:
     return 13
 
 
+def _ep_ni2304_w13_cfg(M: int, dq: int, fused_act: bool) -> tuple[int, int]:
+    """Cold-L2 verified dispatch (cfg, part_ks) for EP6 Backbone NI=2304 W13 on SM80."""
+    env = os.environ.get("VLLM_DSV4_MXFP4_EP2304_W13_CFG")
+    if env is not None:
+        c = int(env)
+        ks = 1 if c in (13, 14) else (8 if c == 12 else (5 if c == 11 else (2 if c == 10 else 4)))
+        return c, ks
+    if dq not in (0, 3) or not fused_act:
+        return (2 if dq in (0, 3) else 4) if M <= _v4_tile_max_tokens() else 5, 4
+    if M <= 12:
+        # c11 dynks3 (KS5/KS4/KS2 static): -15 us/layer @ M=12, -8 us/layer @ M=6
+        return 11, 5
+    if M <= 64:
+        # c10 static KS=2 (CR=4 TW=1 occ=5): -34 us/layer @ M=48 (prose c=16)
+        return 10, 2
+    if M <= 160:
+        # Wave 52B: c13 (PAIRED_GU KS=1, 0 FP32 partials): -2.48ms vs c5 @ M=96 (prose c=48)
+        # AND -1.20ms vs c5 @ M=128 (prose c=64) Cold-L2 180W!
+        return 13, 1
+    if M <= 384:
+        # c10 static KS=2 (CR=4 TW=1 occ=5): 1.6-2.3x faster than c14/c2 at M=192..384 cold-L2!
+        return 10, 2
+    # M > 384 (code/counting c=64 M_EP=432, c=96 M_EP=576): c14 PAIRED_GU KS=1
+    # (0 FP32 partials, small activation buffer, beats slow Marlin)
+    return 14, 1
+
+
+def _ep_ni2304_w2_cfg(M: int, dq: int) -> int:
+    """Cold-L2 verified dispatch cfg for EP6 Backbone NI=2304 W2 (KS=1) on SM80."""
+    env = os.environ.get("VLLM_DSV4_MXFP4_EP2304_W2_CFG")
+    if env is not None:
+        return int(env)
+    if dq not in (0, 3):
+        return 4 if M <= _v4_tile_max_tokens() else 5
+    if M <= 112:
+        return 13  # static CR=6 TW=1: beats w2_splitk KS=3 (-0.51ms @ M=54) & c11/c12 @ M=54..112!
+    if M <= 160:
+        return 12  # static CR=4 TW=1 occ=5: -16 us @ M=144
+    if M <= 320:
+        return 13  # static CR=6 TW=1: -23 us @ M=192, -30 us @ M=288
+    return 12  # static CR=4 TW=1 occ=5: -15 us @ M=384
+
+
+def _dspark_ni1152_w13_cfg(M: int, dq: int, fused_act: bool) -> tuple[int, int]:
+    """Cold-L2 verified dispatch (cfg, part_ks) for DSpark TP2 NI=1152 W13 on SM80."""
+    if dq not in (0, 3) or not fused_act:
+        return 4, 4
+    if M == 2:
+        return 2, 4
+    if M == 4 or (24 <= M <= 48):
+        return 11, 5  # dynks3 static: -6 us @ M=4, -33 us @ M=32
+    if M >= 96:
+        # Wave 51: PAIRED_GU KS=1 (0 FP32 partials): c14 -0.23ms @ M=128, c13 -0.69ms @ M=192!
+        return (14, 1) if M <= 160 else (13, 1)
+    return 4, 4  # CR=16 TW=1: best at M=1, 8, 16, 64
+
+
+def _dspark_ni1152_w2_cfg(M: int, dq: int) -> int:
+    """Cold-L2 verified dispatch cfg for DSpark TP2 NI=1152 W2 on SM80."""
+    if dq not in (0, 3):
+        return 4
+    if M <= 2:
+        return 4  # -6 us @ M=1
+    if M == 8:
+        return 11
+    return 13  # static CR=6 TW=1: -7 us @ M=16, -23 us @ M=32, -25 us @ M=64
+
+
 def _w2_splitk_ks(M: int) -> int:
     return 4 if M < 20 else 3
 
@@ -316,6 +385,12 @@ def clear_shared_experts(dev: torch.device) -> None:
     _PENDING_SHARED.pop((dev.index, torch.cuda.current_stream(dev).cuda_stream), None)
 
 
+def mark_fused_shared(fused_out: torch.Tensor, shared_out: torch.Tensor) -> None:
+    dev = fused_out.device
+    key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
+    _FUSED_SHARED_OUT[key] = (fused_out.data_ptr(), shared_out.data_ptr())
+
+
 def pop_fused_shared(fused_out: torch.Tensor, shared_out: torch.Tensor) -> bool:
     dev = fused_out.device
     key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
@@ -330,15 +405,19 @@ def try_fused_gate_topk_align(
     routed_experts,
     indices_dtype: torch.dtype | None,
     input_ids: torch.Tensor | None,
+    *,
+    force_no_align: bool = False,
+    allow_eplb: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if os.environ.get("VLLM_DSV41_FAST_GATE_TOPK", "0") != "1":
         return None
     if hidden_states.ndim != 2 or not hidden_states.is_cuda:
         return None
     M, K = hidden_states.shape
+    max_fgta_m = 48 if force_no_align else 16
     if (
         M < 1
-        or M > 16
+        or M > max_fgta_m
         or K != _K
         or hidden_states.dtype != torch.bfloat16
         or not hidden_states.is_contiguous()
@@ -366,6 +445,10 @@ def try_fused_gate_topk_align(
     if M > 8 and (E, topk) != (384, 6):
         return None
     cb_param = getattr(router, "e_score_correction_bias", None)
+    has_eplb = bool(
+        getattr(router, "eplb_enabled", False)
+        or getattr(router, "eplb_state", None) is not None
+    )
     if (
         cb_param is None
         or getattr(router, "scoring_func", "") != "sqrtsoftplus"
@@ -373,7 +456,7 @@ def try_fused_gate_topk_align(
         or getattr(router, "_hash_indices_table", None) is not None
         or getattr(router, "num_fused_shared_experts", 0) != 0
         or getattr(router, "capture_fn", None) is not None
-        or getattr(router, "eplb_enabled", False)
+        or (has_eplb and not allow_eplb)
     ):
         return None
     from vllm.model_executor.layers.fused_moe.router.base_router import (
@@ -425,7 +508,9 @@ def try_fused_gate_topk_align(
     local_e = int(getattr(routed_experts, "local_num_experts", E))
     emap = getattr(routed_experts, "expert_map", None)
     do_align = (
-        cuda_align_enabled()
+        not force_no_align
+        and not has_eplb
+        and cuda_align_enabled()
         and type(routed_experts).__name__ == "RoutedExperts"
         and getattr(routed_experts, "_lora_context", None) is None
         and 0 < local_e <= 384
@@ -485,17 +570,22 @@ def try_fused_gate_topk_align(
     )
     if M <= 8:
         fire_pending_mhc_coeff(dev)
+    if has_eplb:
+        topk_ids = router._apply_eplb_mapping(topk_ids)
+        topk_ids = router._convert_indices_dtype(topk_ids, indices_dtype)
     if do_align:
         assert s_ids is not None and e_ids is not None and ntpp is not None
         key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
         _PREALIGNED[key] = (topk_ids.data_ptr(), local_e, 8, s_ids, e_ids, ntpp)
-        logger.info_once(
-            "DSV41: single-kernel fused_gate_topk_align active (E=%d, topk=%d, local_e=%d, pad_mask=%s)",
-            E,
-            topk,
-            local_e,
-            pad_mask is not None,
-        )
+    logger.info_once(
+        "DSV41: single-kernel fused_gate_topk_align active (E=%d, topk=%d, local_e=%d, align=%s, eplb=%s, pad_mask=%s)",
+        E,
+        topk,
+        local_e,
+        do_align,
+        has_eplb,
+        pad_mask is not None,
+    )
     return topk_weights, topk_ids
 
 
@@ -661,6 +751,9 @@ def _scales_ok(s: torch.Tensor, limit: int = 128) -> bool | None:
     return ok
 
 
+_HYBRID_STREAM: dict[str, torch.cuda.Stream] = {}
+
+
 def _counters(dev: torch.device) -> torch.Tensor | None:
     dev_key = str(dev)
     key = (dev_key, torch.cuda.current_stream(dev).cuda_stream)
@@ -672,7 +765,50 @@ def _counters(dev: torch.device) -> torch.Tensor | None:
         _CTR[key] = ctr
         if dev_key not in _CTR_CAPTURE:
             _CTR_CAPTURE[dev_key] = torch.zeros(2, dtype=torch.int32, device=dev)
+    if dev_key not in _HYBRID_STREAM and not torch.cuda.is_current_stream_capturing():
+        _HYBRID_STREAM[dev_key] = torch.cuda.Stream(device=dev, priority=-1)
     return ctr
+
+
+def _hybrid_stream(dev: torch.device) -> torch.cuda.Stream | None:
+    dev_key = str(dev)
+    s = _HYBRID_STREAM.get(dev_key)
+    if s is None and not torch.cuda.is_current_stream_capturing():
+        s = torch.cuda.Stream(device=dev, priority=-1)
+        _HYBRID_STREAM[dev_key] = s
+    return s
+
+
+def hybrid_marlin_enabled() -> bool:
+    return os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MARLIN", "0") == "1"
+
+
+def will_use_hybrid(
+    hidden_states,
+    w1,
+    w2,
+    topk_ids,
+    quant_type,
+    expert_map,
+    workspace=None,
+) -> bool:
+    """Fast pre-check so marlin_moe.py can skip redundant moe_align_block_size."""
+    if not (enabled() and hybrid_marlin_enabled()):
+        return False
+    if expert_map is None:
+        return False
+    M, K = hidden_states.shape
+    if K != _K or w2.size(1) * 16 != 2304 or w1.size(0) > 128:
+        return False
+    min_m = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MIN_TOKENS", "192"))
+    if M < min_m or M > _max_tokens() or M * topk_ids.size(1) > 4096:
+        return False
+    from vllm.scalar_type import scalar_types
+
+    if quant_type != scalar_types.float4_e2m1f:
+        return False
+    ops2 = _ops2()
+    return ops2 is not None and hasattr(ops2, "align_hybrid_ep")
 
 
 def try_run(
@@ -709,6 +845,7 @@ def try_run(
     output=None,
     global_num_experts=-1,
     mul_topk_weights_in_gemm2=True,
+    workspace=None,
 ):
     """Return (tensor, summed) or None to keep the Marlin path.
 
@@ -720,12 +857,18 @@ def try_run(
     M, K = hidden_states.shape
     topk = topk_ids.size(1)
     ni = w2.size(1) * 16
+    use_hybrid_align = (
+        sorted_token_ids is None
+        and will_use_hybrid(
+            hidden_states, w1, w2, topk_ids, quant_type, expert_map, workspace
+        )
+    )
     if (
         quant_type != scalar_types.float4_e2m1f
         or K != _K
         or ni not in _NI_SUPPORTED
         or M > _max_tokens()
-        or block_size_m != 8
+        or (block_size_m != 8 and not use_hybrid_align)
         or hidden_states.dtype != torch.bfloat16
         or not hidden_states.is_cuda
         or input_dtype is not None
@@ -824,6 +967,7 @@ def try_run(
             intermediate_cache13,
             intermediate_cache2,
             output,
+            workspace,
         )
     if not (_scales_ok(w1_scale) and _scales_ok(w2_scale)):
         return None
@@ -933,6 +1077,7 @@ def _try_run_v2(
     intermediate_cache13,
     intermediate_cache2,
     output,
+    workspace=None,
 ):
     if dq not in (0, 1, 2, 3):
         return None
@@ -963,16 +1108,664 @@ def _try_run_v2(
     if not _LOGGED2:
         _LOGGED2 = True
         logger.info(
-            "VLLM_DSV4_MXFP4_DECODE v2: ni=%d dq=%d fused_act=%s fused_sum=%s (order %d)",
+            "VLLM_DSV4_MXFP4_DECODE v2: ni=%d dq=%d fused_act=%s fused_sum=%s (order %d) hybrid_marlin=%s",
             ni,
             dq,
             limit is not None,
             fsum,
             s_order,
+            hybrid_marlin_enabled(),
         )
+    # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):
+    #   - M <= 160 stays on 100% pure native dec2 BM=8 (zero Marlin, zero
+    #     aux_stream starvation, zero empty-kernel overhead on prose c=1..96).
+    #   - M >= 192 splits per-expert dynamically inside CUDA Graph:
+    #       * small/medium experts (cnt <= thresh, default 32) -> native dec2
+    #         BM=16 dynamic-skip CR=4 (2x weight reuse for 9..32 tokens, 100%
+    #         fused SwiGLU, zero aux_stream starvation)
+    #       * hot experts (cnt > thresh) -> Marlin BS=64 + silu_mul_indexed
+    #         (38ms/step faster than dec2 on hot code/counting/SAME routing!)
+    if (
+        hybrid_marlin_enabled()
+        and ni == 2304
+        and expert_map is not None
+        and limit is not None
+        and M >= int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MIN_TOKENS", "192"))
+        and slots <= 4096
+        and w1.size(0) <= 128
+        and dq in (0, 3)
+        and hasattr(ops2, "align_hybrid_ep")
+    ):
+        from vllm import _custom_ops as vllm_ops
+        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+            get_marlin_workspace,
+        )
+        from vllm.scalar_type import scalar_types
+
+        if workspace is None:
+            workspace = get_marlin_workspace(dev)
+
+        local_e = w1.size(0)
+        if M <= 256:
+            # Wave 55B/58: Dynamic BM=16 c14 (BF16_PART, CR=4, MIN_BLK=3, TG=72, occ=3 ->
+            # 2x finer dynamic load balancing + 25% SM free for concurrent Marlin!) +
+            # thresh=8 + Marlin BS=32 (all-time champion: 5,318.01 / 5,024.75, 26.94 st/s).
+            sm_bs_str = os.environ.get("VLLM_DSV4_MXFP4_HYBRID_SM_BS_M256", "16")
+            use_bm16 = (
+                sm_bs_str == "16"
+                and dq == 3
+                and hasattr(ops2, "align_hybrid_bm16_ep")
+                and hasattr(ops2, "gemm_bm_ep")
+            )
+            sm_bs = 16 if use_bm16 else 8
+            thresh = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_THRESH_M256", "8"))
+            big_bs = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_BIG_BS_M256", "32"))
+            bm16_w13_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_W13_CFG_M256", "14"))
+        else:
+            use_bm16 = (
+                os.environ.get("VLLM_DSV4_MXFP4_HYBRID_SM_BS", "16") == "16"
+                and dq == 3
+                and hasattr(ops2, "align_hybrid_bm16_ep")
+                and hasattr(ops2, "gemm_bm_ep")
+            )
+            sm_bs = 16 if use_bm16 else 8
+            thresh_env = int(
+                os.environ.get("VLLM_DSV4_MXFP4_HYBRID_THRESH", "32" if use_bm16 else "16")
+            )
+            thresh = thresh_env
+            big_bs = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_BIG_BS", "48" if use_bm16 else "64"))
+            # Wave 52B/53: c14 (BF16_PART dynamic, CR=4, MIN_BLK=3) stays best at M=384 concurrent 2-stream.
+            bm16_w13_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_W13_CFG", "14"))
+        bm16_w2_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_W2_CFG", "14"))
+        bm8_w13_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_BM8_W13_CFG", "9"))
+        bm8_w2_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_BM8_W2_CFG", "9"))
+        use_conc = (
+            os.environ.get("VLLM_DSV4_MXFP4_HYBRID_CONCURRENT", "1") == "1"
+            and _hybrid_stream(dev) is not None
+        )
+        global _LOGGED_HYBRID
+        if not _LOGGED_HYBRID:
+            _LOGGED_HYBRID = True
+            logger.info(
+                "VLLM_DSV4_MXFP4_HYBRID_MARLIN Wave 56 (dec2 BM=%d c%d+c%d + Marlin BS=%d conc=%s) ACTIVE: M=%d slots=%d local_e=%d thresh=%d",
+                sm_bs,
+                bm16_w13_cfg if use_bm16 else bm8_w13_cfg,
+                bm16_w2_cfg if use_bm16 else bm8_w2_cfg,
+                big_bs,
+                use_conc,
+                M,
+                slots,
+                local_e,
+                thresh,
+            )
+        tid_i32 = (
+            topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+        )
+        max_blk_sm = (slots + local_e * sm_bs) // sm_bs + 4
+        sorted_sm = torch.empty(max_blk_sm * sm_bs, dtype=torch.int32, device=dev)
+        eids_sm = torch.empty(max_blk_sm, dtype=torch.int32, device=dev)
+        ntpp_sm = torch.empty(1, dtype=torch.int32, device=dev)
+        max_blk_lg = (slots + local_e * big_bs) // big_bs + 4
+        sorted_lg = torch.empty(max_blk_lg * big_bs, dtype=torch.int32, device=dev)
+        eids_lg = torch.empty(max_blk_lg, dtype=torch.int32, device=dev)
+        ntpp_lg = torch.empty(1, dtype=torch.int32, device=dev)
+        if use_bm16:
+            ops2.align_hybrid_bm16_ep(
+                tid_i32.view(-1),
+                expert_map,
+                global_e,
+                local_e,
+                thresh,
+                big_bs,
+                sorted_sm,
+                eids_sm,
+                ntpp_sm,
+                sorted_lg,
+                eids_lg,
+                ntpp_lg,
+            )
+        else:
+            ops2.align_hybrid_ep(
+                tid_i32.view(-1),
+                expert_map,
+                global_e,
+                local_e,
+                thresh,
+                big_bs,
+                sorted_sm,
+                eids_sm,
+                ntpp_sm,
+                sorted_lg,
+                eids_lg,
+                ntpp_lg,
+            )
+        h = intermediate_cache2.reshape(-1)[: slots * ni].view(slots, ni)
+        out13 = intermediate_cache13.reshape(-1)[: slots * 2 * ni].view(slots, 2 * ni)
+        tw = topk_weights.view(-1)
+        w1s = w1_scale.view(torch.uint8)
+        w2s = w2_scale.view(torch.uint8)
+        if (use_bm16 and bm16_w13_cfg in (18, 19, 20, 21, 22, 23)) or (
+            not use_bm16 and (bm8_w13_cfg & 15) in (8, 9, 13, 14)
+        ):
+            part = torch.empty(1, dtype=torch.float32, device=dev)
+        else:
+            part_ks = 1 if (
+                (use_bm16 and bm16_w13_cfg in (13, 14, 15, 17, 24, 25))
+            ) else 2
+            part = torch.empty(part_ks * slots * 2 * ni, dtype=torch.float32, device=dev)
+        dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
+        marlin_bps = int(os.environ.get("VLLM_DSV4_MXFP4_HYBRID_MARLIN_BPS", "1"))
+        tw_w2 = (
+            tw
+            if mul_topk_weights_in_gemm2
+            else torch.empty(0, dtype=torch.float32, device=dev)
+        )
+        if use_conc:
+            # Wave 47/54: Concurrent dual-stream chain (disjoint experts & disjoint slots):
+            #   main_s: BM=8 c13+c13 (M<=256) or BM=16 c14+c14 (M>256)
+            #   aux_s:  Marlin W13 -> silu_mul_indexed -> Marlin W2
+            # Uses disjoint `out` buffer so `out13` & `out` never alias while overlapping.
+            aux_s = _hybrid_stream(dev)
+            assert aux_s is not None
+            main_s = torch.cuda.current_stream(dev)
+            out = torch.empty((slots, _K), dtype=torch.bfloat16, device=dev)
+            ev_start = torch.cuda.Event()
+            ev_done = torch.cuda.Event()
+            ev_start.record(main_s)
+            if use_bm16:
+                ops2.gemm_bm_ep(
+                    hidden_states,
+                    w1,
+                    w1s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw,
+                    topk,
+                    slots,
+                    _K,
+                    2 * ni,
+                    True,
+                    16,
+                    bm16_w13_cfg,
+                    True,
+                    limit,
+                    0,
+                    ctr,
+                    sync,
+                    part,
+                    h,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+                ops2.gemm_bm_ep(
+                    h,
+                    w2,
+                    w2s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw_w2,
+                    topk,
+                    slots,
+                    ni,
+                    _K,
+                    False,
+                    16,
+                    bm16_w2_cfg,
+                    False,
+                    0.0,
+                    0,
+                    ctr,
+                    sync,
+                    out,
+                    dummy,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            else:
+                ops2.gemm_ep(
+                    hidden_states,
+                    w1,
+                    w1s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw,
+                    topk,
+                    slots,
+                    _K,
+                    2 * ni,
+                    True,
+                    bm8_w13_cfg,
+                    dq,
+                    True,
+                    limit,
+                    0,
+                    ctr,
+                    sync,
+                    part,
+                    h,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+                ops2.gemm_ep(
+                    h,
+                    w2,
+                    w2s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw_w2,
+                    topk,
+                    slots,
+                    ni,
+                    _K,
+                    False,
+                    bm8_w2_cfg,
+                    dq,
+                    False,
+                    0.0,
+                    0,
+                    ctr,
+                    sync,
+                    out,
+                    dummy,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            with torch.cuda.stream(aux_s):
+                aux_s.wait_event(ev_start)
+                vllm_ops.moe_wna16_marlin_gemm(
+                    hidden_states,
+                    out13,
+                    w1,
+                    None,
+                    w1_scale,
+                    None,
+                    None,
+                    workspace,
+                    sorted_lg,
+                    eids_lg,
+                    ntpp_lg,
+                    topk_weights,
+                    big_bs,
+                    topk,
+                    False,
+                    scalar_types.float4_e2m1f,
+                    M,
+                    2 * ni,
+                    _K,
+                    False,
+                    True,
+                    False,
+                    -1,
+                    -1,
+                    marlin_bps,
+                )
+                ops2.silu_mul_indexed(out13, h, sorted_lg, ntpp_lg, slots, limit)
+                vllm_ops.moe_wna16_marlin_gemm(
+                    h,
+                    out,
+                    w2,
+                    None,
+                    w2_scale,
+                    None,
+                    None,
+                    workspace,
+                    sorted_lg,
+                    eids_lg,
+                    ntpp_lg,
+                    topk_weights,
+                    big_bs,
+                    1,
+                    mul_topk_weights_in_gemm2,
+                    scalar_types.float4_e2m1f,
+                    slots,
+                    _K,
+                    ni,
+                    False,
+                    True,
+                    False,
+                    -1,
+                    -1,
+                    marlin_bps,
+                )
+                ev_done.record(aux_s)
+            main_s.wait_event(ev_done)
+            if not torch.cuda.is_current_stream_capturing():
+                for _t in (
+                    hidden_states,
+                    out13,
+                    h,
+                    out,
+                    sorted_lg,
+                    eids_lg,
+                    ntpp_lg,
+                    topk_weights,
+                ):
+                    _t.record_stream(aux_s)
+        else:
+            # 1a. W13 small/medium experts -> native zero-spill pipelined-s dec2 with fused SwiGLU
+            if use_bm16:
+                ops2.gemm_bm_ep(
+                    hidden_states,
+                    w1,
+                    w1s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw,
+                    topk,
+                    slots,
+                    _K,
+                    2 * ni,
+                    True,
+                    16,
+                    bm16_w13_cfg,
+                    True,
+                    limit,
+                    0,
+                    ctr,
+                    sync,
+                    part,
+                    h,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            else:
+                ops2.gemm_ep(
+                    hidden_states,
+                    w1,
+                    w1s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw,
+                    topk,
+                    slots,
+                    _K,
+                    2 * ni,
+                    True,
+                    10,
+                    dq,
+                    True,
+                    limit,
+                    0,
+                    ctr,
+                    sync,
+                    part,
+                    h,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            # 1b. W13 hot experts (cnt > thresh) -> Marlin + indexed clamp-SwiGLU
+            vllm_ops.moe_wna16_marlin_gemm(
+                hidden_states,
+                out13,
+                w1,
+                None,
+                w1_scale,
+                None,
+                None,
+                workspace,
+                sorted_lg,
+                eids_lg,
+                ntpp_lg,
+                topk_weights,
+                big_bs,
+                topk,
+                False,
+                scalar_types.float4_e2m1f,
+                M,
+                2 * ni,
+                _K,
+                False,
+                True,
+                False,
+                -1,
+                -1,
+                marlin_bps,
+            )
+            ops2.silu_mul_indexed(out13, h, sorted_lg, ntpp_lg, slots, limit)
+            # 2a. W2 small/medium experts -> native dec2
+            out = intermediate_cache13.reshape(-1)[: slots * _K].view(slots, _K)
+            if use_bm16:
+                ops2.gemm_bm_ep(
+                    h,
+                    w2,
+                    w2s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw_w2,
+                    topk,
+                    slots,
+                    ni,
+                    _K,
+                    False,
+                    16,
+                    bm16_w2_cfg,
+                    False,
+                    0.0,
+                    0,
+                    ctr,
+                    sync,
+                    out,
+                    dummy,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            else:
+                w2_c = 13 if (M <= 384 and dq in (0, 3)) else _ep_ni2304_w2_cfg(M, dq)
+                ops2.gemm_ep(
+                    h,
+                    w2,
+                    w2s,
+                    sorted_sm,
+                    eids_sm,
+                    ntpp_sm,
+                    tw_w2,
+                    topk,
+                    slots,
+                    ni,
+                    _K,
+                    False,
+                    w2_c,
+                    dq,
+                    False,
+                    0.0,
+                    0,
+                    ctr,
+                    sync,
+                    out,
+                    dummy,
+                    topk_ids,
+                    expert_map,
+                    global_e,
+                )
+            # 2b. W2 hot experts (cnt > thresh) -> Marlin
+            vllm_ops.moe_wna16_marlin_gemm(
+                h,
+                out,
+                w2,
+                None,
+                w2_scale,
+                None,
+                None,
+                workspace,
+                sorted_lg,
+                eids_lg,
+                ntpp_lg,
+                topk_weights,
+                big_bs,
+                1,
+                mul_topk_weights_in_gemm2,
+                scalar_types.float4_e2m1f,
+                slots,
+                _K,
+                ni,
+                False,
+                True,
+                False,
+                -1,
+                -1,
+                marlin_bps,
+            )
+        if (
+            _plain_moe_sum(moe_sum)
+            and hasattr(ops2, "moe_sum_ep")
+            and (
+                output is None
+                or (
+                    output.dtype == torch.bfloat16
+                    and output.is_contiguous()
+                    and tuple(output.shape) == (M, _K)
+                )
+            )
+        ):
+            y = output if output is not None else torch.empty_like(hidden_states)
+            ops2.moe_sum_ep(out, topk_ids, expert_map, None, y, global_e, local_e)
+            return y, True
+        return out, False
+    # Wave 37a: Pure native dec2 BM=16 CR=4 path for medium decode batches
+    # (e.g. M = 64..160 -> prose c=32/48/64/96) without Marlin 2nd-wave overhead.
+    # Cuts MXFP4 HBM weight re-reads up to 2x vs BM=8 with zero aux_stream starvation.
+    bm16_min_m = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_MIN_TOKENS", "64"))
+    if (
+        bm16_min_m > 0
+        and ni == 2304
+        and expert_map is not None
+        and limit is not None
+        and M >= bm16_min_m
+        and slots <= 4096
+        and w1.size(0) <= 128
+        and dq == 3
+        and hasattr(ops2, "align_bm_ep")
+        and hasattr(ops2, "gemm_bm_ep")
+    ):
+        local_e = w1.size(0)
+        tid_i32 = (
+            topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+        )
+        max_blk = (slots + local_e * 16) // 16 + 4
+        sorted_bm = torch.empty(max_blk * 16, dtype=torch.int32, device=dev)
+        eids_bm = torch.empty(max_blk, dtype=torch.int32, device=dev)
+        ntpp_bm = torch.empty(1, dtype=torch.int32, device=dev)
+        ops2.align_bm_ep(
+            tid_i32.view(-1),
+            expert_map,
+            global_e,
+            local_e,
+            16,
+            sorted_bm,
+            eids_bm,
+            ntpp_bm,
+        )
+        h = intermediate_cache2.reshape(-1)[: slots * ni].view(slots, ni)
+        tw = topk_weights.view(-1)
+        w1s = w1_scale.view(torch.uint8)
+        w2s = w2_scale.view(torch.uint8)
+        bm16_w13_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_PURE_W13_CFG", "20"))
+        bm16_w2_cfg = int(os.environ.get("VLLM_DSV4_MXFP4_BM16_W2_CFG", "14"))
+        if bm16_w13_cfg in (18, 19, 20, 21, 22, 23):
+            part = torch.empty(1, dtype=torch.float32, device=dev)
+        else:
+            part_ks = 1 if bm16_w13_cfg in (13, 14, 15, 17, 24, 25) else 2
+            part = torch.empty(part_ks * slots * 2 * ni, dtype=torch.float32, device=dev)
+        dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
+        ops2.gemm_bm_ep(
+            hidden_states,
+            w1,
+            w1s,
+            sorted_bm,
+            eids_bm,
+            ntpp_bm,
+            tw,
+            topk,
+            slots,
+            _K,
+            2 * ni,
+            True,
+            16,
+            bm16_w13_cfg,
+            True,
+            limit,
+            0,
+            ctr,
+            sync,
+            part,
+            h,
+            topk_ids,
+            expert_map,
+            global_e,
+        )
+        out = intermediate_cache13.reshape(-1)[: slots * _K].view(slots, _K)
+        tw_w2 = (
+            tw
+            if mul_topk_weights_in_gemm2
+            else torch.empty(0, dtype=torch.float32, device=dev)
+        )
+        ops2.gemm_bm_ep(
+            h,
+            w2,
+            w2s,
+            sorted_bm,
+            eids_bm,
+            ntpp_bm,
+            tw_w2,
+            topk,
+            slots,
+            ni,
+            _K,
+            False,
+            16,
+            bm16_w2_cfg,
+            False,
+            0.0,
+            0,
+            ctr,
+            sync,
+            out,
+            dummy,
+            topk_ids,
+            expert_map,
+            global_e,
+        )
+        if (
+            _plain_moe_sum(moe_sum)
+            and hasattr(ops2, "moe_sum_ep")
+            and (
+                output is None
+                or (
+                    output.dtype == torch.bfloat16
+                    and output.is_contiguous()
+                    and tuple(output.shape) == (M, _K)
+                )
+            )
+        ):
+            y = output if output is not None else torch.empty_like(hidden_states)
+            ops2.moe_sum_ep(out, topk_ids, expert_map, None, y, global_e, local_e)
+            return y, True
+        return out, False
+    if sorted_token_ids is None:
+        return None
     if ni == 576:
         w13_cfg, w13_ks = _tp4_w13_cfg(M, dq, limit is not None)
         w2_cfg = _tp4_w2_cfg(M)
+    elif ni == 2304:
+        w13_cfg, w13_ks = _ep_ni2304_w13_cfg(M, dq, limit is not None)
+        w2_cfg = _ep_ni2304_w2_cfg(M, dq)
+    elif ni == 1152:
+        w13_cfg, w13_ks = _dspark_ni1152_w13_cfg(M, dq, limit is not None)
+        w2_cfg = _dspark_ni1152_w2_cfg(M, dq)
     else:
         w13_cfg = (2 if dq in (0, 3) else 4) if M <= _v4_tile_max_tokens() else 5
         w13_ks = 4
@@ -987,7 +1780,7 @@ def _try_run_v2(
         and _plain_moe_sum(moe_sum)
         and (
             False
-            if ni == 576
+            if ni in (576, 1152)
             else (topk <= 3 or M <= 2 or M <= _w2_splitk_max_tokens())
         )
         and (
@@ -1319,4 +2112,21 @@ def _try_run_v2(
             expert_map,
             global_e,
         )
+        if (
+            M >= 32
+            and expert_map is not None
+            and _plain_moe_sum(moe_sum)
+            and hasattr(ops2, "moe_sum_ep")
+            and (
+                output is None
+                or (
+                    output.dtype == torch.bfloat16
+                    and output.is_contiguous()
+                    and tuple(output.shape) == (M, _K)
+                )
+            )
+        ):
+            y = output if output is not None else torch.empty_like(hidden_states)
+            ops2.moe_sum_ep(out, topk_ids, expert_map, None, y, global_e, w1.size(0))
+            return y, True
     return out, False

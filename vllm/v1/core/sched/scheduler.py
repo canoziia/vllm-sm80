@@ -1887,7 +1887,7 @@ class Scheduler(SchedulerInterface):
             ]
         if (
             drafts_needed
-            and num_spec_tokens_to_schedule > 1
+            and num_spec_tokens_to_schedule >= 1
             and num_scheduled_tokens
         ):
             max_draft_k = 0
@@ -1898,7 +1898,7 @@ class Scheduler(SchedulerInterface):
                     break
                 vlim = getattr(req, "verification_draft_limit", None)
                 if vlim is not None:
-                    rk = max(1, min(num_spec_tokens_to_schedule, int(vlim)))
+                    rk = max(0, min(num_spec_tokens_to_schedule, int(vlim)))
                 elif self.dsv41_history_policy is not None:
                     rk = self.dsv41_history_policy.draft_budget(req)
                     if rk is None:
@@ -1909,7 +1909,10 @@ class Scheduler(SchedulerInterface):
                     max_draft_k = rk
                     if max_draft_k >= num_spec_tokens_to_schedule:
                         break
-            if 0 < max_draft_k < num_spec_tokens_to_schedule:
+            if max_draft_k == 0:
+                drafts_needed = False
+                num_spec_tokens_to_schedule = 0
+            elif max_draft_k < num_spec_tokens_to_schedule:
                 num_spec_tokens_to_schedule = max_draft_k
 
         scheduler_output = SchedulerOutput(

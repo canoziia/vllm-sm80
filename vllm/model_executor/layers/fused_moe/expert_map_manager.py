@@ -122,7 +122,11 @@ def determine_expert_placement_strategy(
 ) -> ExpertPlacementStrategy:
     if expert_placement_strategy == "round_robin":
         round_robin_supported = (
-            (num_expert_group is not None and num_expert_group > 1)
+            (
+                (num_expert_group is not None and num_expert_group > 1)
+                or not moe_parallel_config.use_all2all_kernels
+                or moe_parallel_config.use_ag_rs_all2all_kernels
+            )
             and num_redundant_experts == 0
             and not enable_eplb
         )
@@ -137,6 +141,7 @@ def determine_expert_placement_strategy(
         if (
             moe_parallel_config.use_all2all_kernels
             and not moe_parallel_config.needs_round_robin_routing_tables
+            and not moe_parallel_config.use_ag_rs_all2all_kernels
         ):
             logger.warning(
                 "Round-robin expert placement currently only supports "
@@ -422,6 +427,7 @@ class ExpertMapManager:
         if (
             self.moe_parallel_config.use_all2all_kernels
             and not self.moe_parallel_config.needs_round_robin_routing_tables
+            and not self.moe_parallel_config.use_ag_rs_all2all_kernels
         ):
             logger.warning(
                 "Round-robin placement requires DeepEP-ll or NIXL backend. "

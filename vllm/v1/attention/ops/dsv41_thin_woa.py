@@ -315,7 +315,7 @@ def prepare_woa_mxfp8_marlin(wo_a_layer, n_local_groups: int) -> bool:
     cur = torch.cuda.current_stream(dev)
     _alloc_woa_marlin_sent(dev, cur, n_local_groups)
     if dev.index not in _WOA_MARLIN_CAPTURE:
-        buf = torch.empty(max(n_local_groups, 2) * 16 * 2 * 16 * 64, dtype=torch.float32, device=dev)
+        buf = torch.empty(max(n_local_groups, 2) * 16 * 2 * 32 * 64, dtype=torch.float32, device=dev)
         buf.view(torch.int32).fill_(-1)
         _WOA_MARLIN_CAPTURE[dev.index] = buf
     try:
@@ -340,7 +340,7 @@ def thin_woa_marlin(
     r2 = _ops_r2()
     assert r2 is not None
     if (
-        1 <= m <= 192
+        1 <= m <= 384
         and k == 4096
         and x.dtype == torch.bfloat16
         and x.stride(2) == 1
@@ -351,7 +351,20 @@ def thin_woa_marlin(
         part = _get_woa_marlin_sent(x.device, g)
         if part is not None:
             out = torch.empty((m, g, 1024), device=x.device, dtype=x.dtype)
-            r2.woa_marlin_ksplit(x, w_marlin, s_marlin.view(torch.uint8), part, out)
+            # Wave 48: On G=4 (TP=2), default TB=6 (48 tok/CTA) spills past 252 resident CTAs
+            # at M=160..192 (256 CTAs = 4.88ms vs TB=8 cfg=80 192 CTAs = 1.84ms, -3.04ms/step!).
+            if (
+                g == 4
+                and (145 <= m <= 192 or m >= 352)
+                and hasattr(r2, "woa_marlin_ksplit_cfg")
+            ):
+                r2.woa_marlin_ksplit_cfg(
+                    x, w_marlin, s_marlin.view(torch.uint8), part, out, 80
+                )
+            else:
+                r2.woa_marlin_ksplit(
+                    x, w_marlin, s_marlin.view(torch.uint8), part, out
+                )
             return out
     from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
         get_dequant_mxfp8_scratch,

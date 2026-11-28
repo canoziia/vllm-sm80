@@ -198,6 +198,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         prefix: str = "",
         use_sequence_parallel: bool = False,
         reduce_results: bool = True,
+        disable_ep: bool = False,
     ):
         config = vllm_config.model_config.hf_config
         n_routed_experts = config.n_routed_experts
@@ -218,6 +219,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             num_hash_layers=0,
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
+            disable_ep=disable_ep,
         )
 
     def defer_finalize(self) -> None:
@@ -433,6 +435,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         fuse_mhc_all_reduce: bool = False,
         kv_write_only: bool = False,
         replicated_attn: bool = False,
+        disable_ep: bool = False,
     ):
         super().__init__()
 
@@ -442,6 +445,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
         self.kv_write_only = kv_write_only
         self.replicated_attn = replicated_attn
+        self.disable_ep = disable_ep
         # SM80 runs every mHC boundary through its CuTe DSL kernels, SM90 the
         # small ones, with the coefficients on mhc_stream in FULL graphs of up
         # to this many tokens.
@@ -449,7 +453,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.mhc_overlap_max_tokens = (
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
         )
-        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        self.use_sequence_parallel = (
+            False if disable_ep else _use_sequence_parallel(vllm_config)
+        )
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -495,6 +501,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 prefix=f"{prefix}.ffn",
                 use_sequence_parallel=self.use_sequence_parallel,
                 reduce_results=not fuse_mhc_all_reduce,
+                disable_ep=disable_ep,
             )
 
             self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -784,82 +791,439 @@ class DeepseekV4DecoderLayer(nn.Module):
                 norm_eps=self.attn_norm.variance_epsilon,
             )
         else:
-            # The collapse already reads the post-mapped streams, so the mean
-            # aux consumers want comes out of the same kernel.
-            residual, post_mix, res_mix, x, attn_pre, aux = mhc_shifted_post_pre(
+            # Wave 52B: Check if previous layer's EP ReduceScatter already fused
+            # PostCollapse (residual update + collapse + RMSNorm) directly in registers!
+            _fused_ep_pc = None
+            if (
+                self.use_sequence_parallel
+                and self.ampere_mhc
+                and not capture_previous_aux
+                and isinstance(x, torch.Tensor)
+            ):
+                from .specialized_decode.ampere.ep_collectives import (
+                    pop_fused_ep_post_collapse,
+                )
+
+                _fused_ep_pc = pop_fused_ep_post_collapse(x)
+            if _fused_ep_pc is not None:
+                from .specialized_decode.ampere.mhc import mhc_coefficients
+
+                residual, x = _fused_ep_pc
+                post_mix, res_mix, attn_pre = mhc_coefficients(
+                    None,
+                    residual,
+                    None,
+                    None,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    stream=mhc_stream,
+                )
+                post_mix = post_mix.unsqueeze(-1)
+            else:
+                # The collapse already reads the post-mapped streams, so the mean
+                # aux consumers want comes out of the same kernel.
+                residual, post_mix, res_mix, x, attn_pre, aux = mhc_shifted_post_pre(
+                    x,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    pre_mix=pre_mix,
+                    norm_weight=self.attn_norm.weight,
+                    norm_eps=self.attn_norm.variance_epsilon,
+                    capture_aux=capture_previous_aux,
+                    stream=mhc_stream,
+                    reduce_results=self.fuse_mhc_all_reduce,
+                    boundary_weight=self.hc_attn_boundary_weight,
+                    defer_coeff=(
+                        mhc_stream is not None
+                        and self.ampere_mhc
+                        and positions.shape[0] <= 192
+                        and self.fuse_mhc_all_reduce
+                        and not self.use_sequence_parallel
+                    ),
+                )
+                if capture_previous_aux:
+                    previous_aux = aux
+
+        _defer_sp_rs = False
+        if self.use_sequence_parallel and self.replicated_attn:
+            attn_metadata = get_forward_context().attn_metadata
+            swa_meta = (
+                attn_metadata.get(self.attn.swa_cache_layer.prefix)
+                if isinstance(attn_metadata, dict)
+                else None
+            )
+            num_tokens = positions.shape[0]
+            dec_rs_min = int(
+                os.environ.get("VLLM_DSV41_DECODE_ROW_SHARD_ATTN_MIN_TOKENS", "256")
+            )
+            can_row_shard_prefill = (
+                not torch.cuda.is_current_stream_capturing()
+                and num_tokens >= 128
+                and swa_meta is not None
+                and getattr(swa_meta, "num_decode_tokens", 1) == 0
+                and getattr(swa_meta, "num_prefill_tokens", 0) > 0
+            )
+            can_row_shard_decode = (
+                dec_rs_min > 0
+                and num_tokens >= dec_rs_min
+                and (num_tokens % 2) == 0
+                and swa_meta is not None
+                and getattr(swa_meta, "num_prefill_tokens", 1) == 0
+                and getattr(swa_meta, "num_decode_tokens", 0) == num_tokens
+            )
+            if (can_row_shard_prefill or can_row_shard_decode) and hasattr(
+                self.attn, "_prepare_and_attn_row_sharded"
+            ):
+                # Row-sharded 64-head attention directly on SP [S, H]:
+                # ZERO H=5120 AllGather / ReduceScatter across encoder layers!
+                from vllm.distributed import (
+                    get_tensor_model_parallel_rank,
+                    tensor_model_parallel_all_gather,
+                )
+
+                from .specialized_decode.ampere.ep_collectives import (
+                    try_tp_sp_all_gather_exact,
+                )
+
+                S = x.shape[0]
+                tp_rank = get_tensor_model_parallel_rank()
+                r_lo = tp_rank * S
+                valid = max(0, min(num_tokens, r_lo + S) - r_lo)
+
+                def _ag_exact(t: torch.Tensor) -> torch.Tensor:
+                    res = try_tp_sp_all_gather_exact(t)
+                    if res is None:
+                        res = tensor_model_parallel_all_gather(t.contiguous(), 0)
+                    return res[:num_tokens]
+
+                qr_kv_loc, kv_score_loc, idx_w_loc = (
+                    self.attn._run_parallel_input_projections(x)
+                )
+                qr_loc, _, kv_loc = self.attn._split_qkv_and_norm(qr_kv_loc)
+                del qr_kv_loc
+                assert kv_loc is not None
+                kv_full = _ag_exact(kv_loc)
+                kv_score_full = (
+                    _ag_exact(kv_score_loc) if kv_score_loc is not None else None
+                )
+                del kv_loc, kv_score_loc
+                qr_v = qr_loc[:valid].contiguous() if valid < S else qr_loc
+                idx_w_v = (
+                    (idx_w_loc[:valid].contiguous() if valid < S else idx_w_loc)
+                    if idx_w_loc is not None
+                    else None
+                )
+                del qr_loc, idx_w_loc
+                attn_out_loc = self.attn._alloc_attn_out(valid, qr_v)
+                self.attn._prepare_and_attn_row_sharded(
+                    qr_v,
+                    kv_full,
+                    kv_score_full,
+                    idx_w_v,
+                    positions,
+                    r_lo,
+                    r_lo + valid,
+                    attn_out_loc,
+                )
+                del qr_v, kv_full, kv_score_full, idx_w_v
+                if valid == S:
+                    pos_loc = positions[r_lo : r_lo + S].contiguous()
+                    x = self.attn._o_proj(attn_out_loc, pos_loc)
+                    del pos_loc
+                else:
+                    x_out = x.new_zeros((S, self.hidden_size))
+                    if valid > 0:
+                        pos_loc = positions[r_lo : r_lo + valid].contiguous()
+                        self.attn._o_proj(attn_out_loc, pos_loc, out=x_out[:valid])
+                        del pos_loc
+                    x = x_out
+                del attn_out_loc
+                if post_mix is None:
+                    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                        finish_pending_mhc_coeff,
+                    )
+
+                    post_mix, res_mix, attn_pre = finish_pending_mhc_coeff(
+                        residual.device
+                    )
+            elif getattr(self.attn, "_tp_sliced_ready", False):
+                if (
+                    os.environ.get("VLLM_DSV41_PRE_AG_QKV_A", "0") == "1"
+                    and self.attn.compressor is None
+                    and x.shape[0] <= 192
+                    and x.dtype == torch.bfloat16
+                    and hasattr(self.attn, "forward_tp_sliced_preproj")
+                ):
+                    from vllm.distributed import tensor_model_parallel_all_gather
+
+                    from .specialized_decode.ampere.ep_collectives import (
+                        try_tp_sp_all_gather_exact,
+                    )
+
+                    qr_kv_loc, kv_score_loc, idx_w_loc = (
+                        self.attn._run_parallel_input_projections(x)
+                    )
+                    S = x.shape[0]
+                    q_dt = qr_kv_loc.dtype
+                    q_b = qr_kv_loc.contiguous().view(torch.bfloat16)
+                    w0 = q_b.shape[1]
+                    if idx_w_loc is None and (w0 % 256) == 0:
+                        g = try_tp_sp_all_gather_exact(q_b)
+                        if g is None:
+                            g = tensor_model_parallel_all_gather(q_b, 0)
+                        qr_kv_full = g[:num_tokens].view(q_dt)
+                        idx_w_full = None
+                    else:
+                        i_dt = idx_w_loc.dtype if idx_w_loc is not None else torch.bfloat16
+                        i_b = (
+                            idx_w_loc.contiguous().view(torch.bfloat16)
+                            if idx_w_loc is not None
+                            else None
+                        )
+                        w2 = i_b.shape[1] if i_b is not None else 0
+                        d_pad = ((w0 + w2 + 255) // 256) * 256
+                        packed = q_b.new_empty((S, d_pad))
+                        packed[:, :w0].copy_(q_b)
+                        if i_b is not None:
+                            packed[:, w0 : w0 + w2].copy_(i_b)
+                        g = try_tp_sp_all_gather_exact(packed)
+                        if g is None:
+                            g = tensor_model_parallel_all_gather(packed, 0)
+                        g = g[:num_tokens]
+                        qr_kv_full = g[:, :w0].contiguous().view(q_dt)
+                        idx_w_full = (
+                            g[:, w0 : w0 + w2].contiguous().view(i_dt)
+                            if i_b is not None
+                            else None
+                        )
+                    x = self.attn.forward_tp_sliced_preproj(
+                        positions, qr_kv_full, None, idx_w_full
+                    )
+                else:
+                    x = sp_all_gather(x)[:num_tokens]
+                    x = self.attn.forward_tp_sliced(positions, x)
+                if post_mix is None:
+                    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                        finish_pending_mhc_coeff,
+                    )
+
+                    post_mix, res_mix, attn_pre = finish_pending_mhc_coeff(
+                        residual.device
+                    )
+                if self.ampere_mhc:
+                    _defer_sp_rs = True
+                else:
+                    x = sp_reduce_scatter(x)
+            else:
+                from vllm.distributed import (
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                S = x.shape[0]
+                x = sp_all_gather(x)[:num_tokens]
+                x = self.attn(positions, x, None)
+                if post_mix is None:
+                    from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                        finish_pending_mhc_coeff,
+                    )
+
+                    post_mix, res_mix, attn_pre = finish_pending_mhc_coeff(
+                        residual.device
+                    )
+                tp_rank = get_tensor_model_parallel_rank()
+                r_lo = tp_rank * S
+                valid = max(0, min(num_tokens, r_lo + S) - r_lo)
+                x_out = x.new_zeros((S, self.hidden_size))
+                if valid > 0:
+                    x_out[:valid].copy_(x[r_lo : r_lo + valid])
+                x = x_out
+        else:
+            if (
+                self.use_sequence_parallel
+                and os.environ.get("VLLM_DSV41_PRE_AG_QKV_A", "0") == "1"
+                and getattr(self.attn, "compressor", None) is None
+                and x.shape[0] <= 192
+                and x.dtype == torch.bfloat16
+                and hasattr(self.attn, "forward_preproj")
+            ):
+                from vllm.distributed import tensor_model_parallel_all_gather
+
+                from .specialized_decode.ampere.ep_collectives import (
+                    try_tp_sp_all_gather_exact,
+                )
+
+                num_tokens = positions.shape[0]
+                qr_kv_loc, kv_score_loc, idx_w_loc = (
+                    self.attn._run_parallel_input_projections(x)
+                )
+                S = x.shape[0]
+                q_dt = qr_kv_loc.dtype
+                q_b = qr_kv_loc.contiguous().view(torch.bfloat16)
+                w0 = q_b.shape[1]
+                if idx_w_loc is None and (w0 % 256) == 0:
+                    g = try_tp_sp_all_gather_exact(q_b)
+                    if g is None:
+                        g = tensor_model_parallel_all_gather(q_b, 0)
+                    qr_kv_full = g[:num_tokens].view(q_dt)
+                    idx_w_full = None
+                else:
+                    i_dt = idx_w_loc.dtype if idx_w_loc is not None else torch.bfloat16
+                    i_b = (
+                        idx_w_loc.contiguous().view(torch.bfloat16)
+                        if idx_w_loc is not None
+                        else None
+                    )
+                    w2 = i_b.shape[1] if i_b is not None else 0
+                    d_pad = ((w0 + w2 + 255) // 256) * 256
+                    packed = q_b.new_empty((S, d_pad))
+                    packed[:, :w0].copy_(q_b)
+                    if i_b is not None:
+                        packed[:, w0 : w0 + w2].copy_(i_b)
+                    g = try_tp_sp_all_gather_exact(packed)
+                    if g is None:
+                        g = tensor_model_parallel_all_gather(packed, 0)
+                    g = g[:num_tokens]
+                    qr_kv_full = g[:, :w0].contiguous().view(q_dt)
+                    idx_w_full = (
+                        g[:, w0 : w0 + w2].contiguous().view(i_dt)
+                        if i_b is not None
+                        else None
+                    )
+                x = self.attn.forward_preproj(
+                    positions, qr_kv_full, None, idx_w_full
+                )
+            else:
+                if self.use_sequence_parallel:
+                    x = sp_all_gather(x)[: positions.shape[0]]
+
+                x = self.attn(positions, x, None)
+            if post_mix is None:
+                from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
+                    finish_pending_mhc_coeff,
+                )
+
+                post_mix, res_mix, attn_pre = finish_pending_mhc_coeff(residual.device)
+            # With GEMM-RS bound, the attention output is already this rank's
+            # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
+            if self.use_sequence_parallel and self.attn.gemm_rs is None:
+                if self.ampere_mhc:
+                    _defer_sp_rs = True
+                else:
+                    x = sp_reduce_scatter(x)
+
+        if mhc_stream is not None:
+            torch.cuda.current_stream().wait_stream(mhc_stream)
+        _fused_sp_mhc = False
+        if _defer_sp_rs:
+            from .specialized_decode.ampere.ep_collectives import (
+                try_tp_sp_reduce_scatter_post_collapse,
+            )
+
+            _res_inp = try_tp_sp_reduce_scatter_post_collapse(
                 x,
                 residual,
                 post_mix,
                 res_mix,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
+                attn_pre,
+                self.ffn_norm.weight,
+                self.ffn_norm.variance_epsilon,
+            )
+            if _res_inp is not None:
+                from .specialized_decode.ampere.mhc import mhc_coefficients
+
+                residual, x = _res_inp
+                post_mix, res_mix, ffn_pre = mhc_coefficients(
+                    None,
+                    residual,
+                    None,
+                    None,
+                    self.hc_ffn_fn,
+                    self.hc_ffn_scale,
+                    self.hc_ffn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    stream=mhc_stream,
+                )
+                post_mix = post_mix.unsqueeze(-1)
+                _fused_sp_mhc = True
+            else:
+                x = sp_reduce_scatter(x)
+        if not _fused_sp_mhc:
+            residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
                 self.rms_norm_eps,
                 self.hc_eps,
                 self.hc_eps,
                 self.hc_post_alpha,
                 self.hc_sinkhorn_iters,
-                pre_mix=pre_mix,
-                norm_weight=self.attn_norm.weight,
-                norm_eps=self.attn_norm.variance_epsilon,
-                capture_aux=capture_previous_aux,
+                pre_mix=attn_pre,
+                norm_weight=self.ffn_norm.weight,
+                norm_eps=self.ffn_norm.variance_epsilon,
                 stream=mhc_stream,
-                reduce_results=self.fuse_mhc_all_reduce,
-                boundary_weight=self.hc_attn_boundary_weight,
-                defer_coeff=(
-                    mhc_stream is not None
-                    and self.ampere_mhc
-                    and positions.shape[0] <= 192
-                    and self.fuse_mhc_all_reduce
-                    and not self.use_sequence_parallel
-                ),
+                reduce_results=self.fuse_mhc_all_reduce and not self.replicated_attn,
+                boundary_weight=self.hc_ffn_boundary_weight,
+                defer_coeff=(mhc_stream is not None and self.ampere_mhc and x.shape[0] <= 192 and self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0])),
             )
-            if capture_previous_aux:
-                previous_aux = aux
-
-        if self.use_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
-
-        x = self.attn(positions, x, None)
-        if post_mix is None:
-            from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
-                finish_pending_mhc_coeff,
-            )
-
-            post_mix, res_mix, attn_pre = finish_pending_mhc_coeff(residual.device)
-        # With GEMM-RS bound, the attention output is already this rank's
-        # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
-        if self.use_sequence_parallel and self.attn.gemm_rs is None:
-            x = sp_reduce_scatter(x)
-
-        if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
-        residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
-            x,
-            residual,
-            post_mix,
-            res_mix,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            self.rms_norm_eps,
-            self.hc_eps,
-            self.hc_eps,
-            self.hc_post_alpha,
-            self.hc_sinkhorn_iters,
-            pre_mix=attn_pre,
-            norm_weight=self.ffn_norm.weight,
-            norm_eps=self.ffn_norm.variance_epsilon,
-            stream=mhc_stream,
-            reduce_results=self.fuse_mhc_all_reduce and not self.replicated_attn,
-            boundary_weight=self.hc_ffn_boundary_weight,
-            defer_coeff=(mhc_stream is not None and self.ampere_mhc and x.shape[0] <= 192 and self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0])),
-        )
         if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
         else:
-            x = self.ffn(x, input_ids, mega_gate_metadata)
+            _next_norm = getattr(self, "_next_ep_pc_norm", None)
+            _armed_ep_pc = False
+            if (
+                _next_norm is not None
+                and self.use_sequence_parallel
+                and self.ampere_mhc
+                and post_mix is not None
+                and res_mix is not None
+                and ffn_pre is not None
+                and 0 < residual.shape[0] <= self.mhc_overlap_max_tokens
+            ):
+                from .specialized_decode.ampere.ep_collectives import (
+                    clear_pending_ep_post_collapse,
+                    set_pending_ep_post_collapse,
+                )
+
+                set_pending_ep_post_collapse(
+                    residual,
+                    post_mix,
+                    res_mix,
+                    ffn_pre,
+                    _next_norm.weight,
+                    _next_norm.variance_epsilon,
+                    mhc_stream,
+                )
+                _armed_ep_pc = True
+            try:
+                x = self.ffn(x, input_ids, mega_gate_metadata)
+            finally:
+                if _armed_ep_pc:
+                    clear_pending_ep_post_collapse(residual.device)
         if post_mix is None:
             from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
                 finish_pending_mhc_coeff,
@@ -1036,8 +1400,8 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> None:
         """Write the KV `forward` would for the replay layers' inputs, skipping
         the rest of the layer; the replay batch then reruns its rows."""
-        # The replay batch rules out Engram and sequence parallel here.
-        assert self.engram is None and not self.use_sequence_parallel
+        # The replay batch rules out Engram here.
+        assert self.engram is None
         *_, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -1057,6 +1421,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
         )
+        if self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         self.attn.forward_kv(positions, x)
 
 
@@ -1164,11 +1530,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # supports_mhc_all_reduce tells apart) fuse the all-reduce; SM80's
         # boundaries take it with their own two-shot kernel.
         fused_all_reduce = supports_mhc_all_reduce(vllm_config)
-        ampere_all_reduce = (
-            ampere_mhc_overlap
-            and not self.use_sequence_parallel
-            and supports_ampere_all_reduce(vllm_config)
+        ampere_ar_supported = ampere_mhc_overlap and supports_ampere_all_reduce(
+            vllm_config
         )
+        ampere_all_reduce = ampere_ar_supported and not self.use_sequence_parallel
         self.fuse_mhc_all_reduce = (
             (mhc_overlap or ampere_mhc_overlap) and fused_all_reduce
         ) or ampere_all_reduce
@@ -1183,6 +1548,63 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 init_ampere_all_reduce(vllm_config)
                 # The row-sharded indexers' gathers need the same peer access.
                 init_ampere_all_gather(vllm_config)
+        elif ampere_ar_supported:
+            # Backbone uses sequence parallelism (e.g. TP2 x DP3 x EP6), but
+            # local TP peers still support Lamport P2P for DSpark (EP=1, SP=False),
+            # target embed_tokens, and row-sharded indexer decode gathers.
+            from .specialized_decode.ampere.ep_collectives import (
+                init_dp_engram_collectives,
+                init_ep_collectives,
+                init_tp_sp_collectives,
+            )
+            from .specialized_decode.ampere.indexer import init_ampere_all_gather
+
+            init_ampere_all_reduce(vllm_config)
+            init_ampere_all_gather(vllm_config)
+            if self.use_sequence_parallel:
+                tp_size = get_tensor_model_parallel_world_size()
+                max_cg = max(
+                    int(vllm_config.compilation_config.max_cudagraph_capture_size or 384),
+                    192,
+                )
+                cap_rows = max(192, (max_cg + tp_size - 1) // tp_size)
+                mnbt = int(vllm_config.scheduler_config.max_num_batched_tokens or 4096)
+                from vllm.models.deepseek_v41.common.engram import get_engram_dp_group
+
+                engram_dp = get_engram_dp_group()
+                edp_world = engram_dp.world_size if engram_dp is not None else 1
+                n_hash_cols = (
+                    int(getattr(config, "engram_max_ngram_size", 4)) - 1
+                ) * int(getattr(config, "engram_n_heads", 8))
+                engram_hdim = int(getattr(config, "engram_head_dim", 256))
+                n_engram_layers = len(
+                    getattr(config, "engram_layer_ids", (1, 15)) or ()
+                )
+                part_cols = max(1, n_hash_cols // max(1, tp_size * edp_world))
+                engram_sp_row_bytes = (part_cols * edp_world) * engram_hdim * 2
+                init_tp_sp_collectives(
+                    get_tp_group(),
+                    hidden=config.hidden_size,
+                    capacity=cap_rows,
+                    max_prefill_tokens=mnbt,
+                    engram_sp_row_bytes=engram_sp_row_bytes,
+                )
+                if self.parallel_config.enable_expert_parallel:
+                    from vllm.distributed import get_ep_group
+
+                    init_ep_collectives(
+                        get_ep_group(),
+                        hidden=config.hidden_size,
+                        capacity=cap_rows,
+                        max_prefill_tokens_per_rank=(mnbt + tp_size - 1) // tp_size,
+                    )
+                if engram_dp is not None and engram_dp.world_size > 1:
+                    init_dp_engram_collectives(
+                        engram_dp,
+                        row_bytes=part_cols * engram_hdim * 2,
+                        capacity=max(cap_rows * 2, 384),
+                        hash_row_bytes=n_engram_layers * n_hash_cols * 4,
+                    )
 
         self._pcie_dma_ring = None
         if (
@@ -1231,7 +1653,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
-                reduce_results=not ampere_all_reduce,
+                reduce_results=not ampere_ar_supported,
                 prefix=f"{prefix}.embed_tokens",
             )
         else:
@@ -1331,6 +1753,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 config.num_hidden_layers - 1,
             )
         else:
+            from .specialized_decode.ampere.pcie_dma_ring import (
+                prefill_row_shard_attn_enabled,
+            )
+
+            kv_source_ids = getattr(config, "kv_source_layer_ids", None)
+            enc_cut = max(kv_source_ids) if kv_source_ids else 0
+            use_hybrid_row_shard_attn = (
+                prefill_row_shard_attn_enabled()
+                and get_tensor_model_parallel_world_size() == 2
+                and is_ampere()
+                and self.use_sequence_parallel
+                and enc_cut > 0
+            )
             self.start_layer, self.end_layer, self.layers = make_layers(
                 config.num_hidden_layers,
                 lambda prefix: DeepseekV4DecoderLayer(
@@ -1344,9 +1779,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     run_gemm_rs=self.run_gemm_rs,
                     mhc_stream=mhc_stream,
                     fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                    replicated_attn=(
+                        use_hybrid_row_shard_attn
+                        and int(prefix.rsplit(".", 1)[-1]) < enc_cut
+                    ),
                 ),
                 prefix=f"{prefix}.layers",
             )
+            if use_hybrid_row_shard_attn:
+                logger.info_once(
+                    "DSV4.1 hybrid row-sharded encoder attention enabled on "
+                    "layers 0-%d (64-head row-sharded prefill, TP2-sliced decode).",
+                    enc_cut - 1,
+                )
         if self.pipeline_relay is not None:
             self.pipeline_relay.configure(
                 self.layers[self.start_layer].attn, vllm_config
@@ -1378,7 +1823,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # SM80 and SM90 gather the Engram columns, and the logits (in the
         # causal LM), with the Lamport kernel of columns.py.
         self.column_gathers = False
-        if (is_ampere() or is_hopper()) and not self.use_sequence_parallel:
+        if (is_ampere() or is_hopper()) and (
+            not self.use_sequence_parallel or is_ampere()
+        ):
             from .specialized_decode.ampere.columns import supports_column_gathers
 
             self.column_gathers = supports_column_gathers(vllm_config)
@@ -1417,6 +1864,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 metadata_prefixes,
                 self.layers[cut].attn.swa_cache_layer.prefix,
                 lambda: any(i < cut for i in self.aux_hidden_state_layers),
+                use_sequence_parallel=self.use_sequence_parallel,
+                num_late_aux=lambda: sum(
+                    1
+                    for i in self.aux_hidden_state_layers
+                    if cut <= i <= self.end_layer
+                ),
             )
             logger.info_once(
                 "Decoder SWA bounded replay: in eager prefill steps, layer %d "
@@ -1889,8 +2342,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 and getattr(self.layers[idx + 1], "engram", True) is None
                 and getattr(self.layers[idx + 1], "fuse_mhc_all_reduce", False)
             )
+            fuse_ep_pc_next = (
+                self.use_sequence_parallel
+                and (idx + 1) < layer_ids.stop
+                and getattr(self.layers[idx + 1], "engram", True) is None
+                and (idx + 1) not in self.aux_hidden_state_layers
+                and getattr(self.layers[idx], "ampere_mhc", False)
+                and getattr(self.layers[idx + 1], "ampere_mhc", False)
+            )
             if defer_this:
                 _set_defer(dev, True)
+            if fuse_ep_pc_next:
+                self.layers[idx]._next_ep_pc_norm = self.layers[idx + 1].attn_norm
             try:
                 hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
                     self.layers[idx](
@@ -1908,12 +2371,24 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     )
                 )
             finally:
+                if fuse_ep_pc_next:
+                    self.layers[idx]._next_ep_pc_norm = None
                 if defer_this:
                     _set_defer(dev, False)
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
+                skip_aux_ag = (
+                    self.decoder_replay_layers is not None
+                    and self.decoder_replay_layers.replay_batch is not None
+                    and self.decoder_replay_layers.replay_batch.skip_layers
+                )
                 if self.use_sequence_parallel:
-                    previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
+                    if skip_aux_ag:
+                        previous_aux = previous_aux.new_zeros(
+                            (full_num_tokens, previous_aux.shape[-1])
+                        )
+                    else:
+                        previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
@@ -3522,9 +3997,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        elif parallel_config.use_ubatching:
             reason = (
-                "the replay-layer batch shrinks per rank, which sequence and "
+                "the replay-layer batch shrinks per rank, which "
                 "microbatching cannot follow"
             )
         elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):

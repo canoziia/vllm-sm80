@@ -191,6 +191,13 @@ class PrefillRowShard:
         # The local input must outlive the async PyNCCL gather's enqueued copy.
         local = topk_buffer[self.start : self.stop, :width].contiguous()
         end = self.num_decode_tokens + sum(self.sizes)
+        if all(s == self.sizes[0] for s in self.sizes):
+            from .ep_collectives import try_tp_dma_all_gather_raw
+
+            fast = try_tp_dma_all_gather_raw(local)
+            if fast is not None:
+                topk_buffer[self.num_decode_tokens : end, :width] = fast
+                return
         topk_buffer[self.num_decode_tokens : end, :width] = get_tp_group().all_gatherv(
             local, dim=0, sizes=self.sizes
         )
