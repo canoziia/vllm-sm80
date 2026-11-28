@@ -158,6 +158,95 @@ KSPLIT_NOBAR_M64 = {
     (1152, 5120): 81,   # DSpark w2 (S=1): 12.42us vs 16.74us (-4.33us!)
 }
 MAX_WARPS = 128 * 2 * 4
+_SM_COUNTS: dict[int, int] = {}
+
+# Spin-wait (S > 1) no-barrier K-split configs: cfg -> (S, min_resident_ctas_per_sm).
+# Co-residency requires (N // 64) * S <= min_resident_ctas_per_sm * sm_count;
+# otherwise select() falls back to lock-free splitk / SM-clamped streamk so GPUs
+# with fewer SMs (e.g. 70-SM CMP 170HX or <108-SM GA100-ROM) can never deadlock.
+_KSPLIT_NOBAR_SPIN: dict[int, tuple[int, int]] = {
+    0: (4, 3),
+    3: (6, 3),
+    6: (4, 3),
+    7: (2, 3),
+    8: (5, 2),
+    9: (2, 4),
+    10: (4, 3),
+    14: (4, 2),
+    15: (5, 2),
+    16: (4, 3),
+    18: (2, 3),
+    30: (4, 2),
+    33: (2, 2),
+    35: (4, 2),
+    37: (5, 2),
+    40: (4, 2),
+    43: (2, 2),
+    45: (4, 2),
+    47: (5, 2),
+    60: (4, 2),
+    63: (2, 2),
+    65: (4, 2),
+    67: (5, 2),
+    68: (2, 2),
+    80: (4, 2),
+    83: (2, 2),
+    85: (4, 2),
+    87: (5, 2),
+    88: (2, 2),
+}
+
+_KSPLIT_NOBAR_SWIGLU_SPIN: dict[int, tuple[int, int]] = {
+    0: (4, 2),
+    1: (2, 2),
+    2: (8, 4),
+    3: (4, 2),
+    10: (4, 2),
+    11: (2, 2),
+    12: (8, 4),
+    13: (4, 2),
+    14: (4, 2),
+    17: (2, 2),
+    32: (2, 2),
+    33: (4, 2),
+    42: (2, 2),
+    43: (4, 2),
+    62: (2, 2),
+    63: (4, 2),
+    82: (2, 2),
+    83: (4, 2),
+}
+
+
+def _sm_count(device: torch.device | None) -> int:
+    if device is None or device.type != "cuda":
+        return 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    n = _SM_COUNTS.get(idx)
+    if n is None:
+        n = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNTS[idx] = n
+    return n
+
+
+def _ksplit_nobar_fits(cfg: int, size_n: int, sm_count: int) -> bool:
+    if sm_count <= 0:
+        return True
+    spin = _KSPLIT_NOBAR_SPIN.get(cfg)
+    if spin is None:
+        return True  # S == 1: lock-free
+    s_slices, min_occ = spin
+    return (size_n // 64) * s_slices <= min_occ * sm_count
+
+
+def _ksplit_nobar_swiglu_fits(cfg: int, size_n: int, sm_count: int) -> bool:
+    if sm_count <= 0:
+        return True
+    spin = _KSPLIT_NOBAR_SWIGLU_SPIN.get(cfg)
+    if spin is None:
+        return True  # S == 1: lock-free
+    s_slices, min_occ = spin
+    return (size_n // 128) * s_slices <= min_occ * sm_count
 _SCRATCH: dict[tuple[int | None, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _CAPTURE_ROOT_SCRATCH: dict[int | None, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -220,7 +309,7 @@ def scratch(device: torch.device):
     return _alloc_scratch_on_stream(device, stream)
 
 
-def select(M: int, K: int, N: int):
+def select(M: int, K: int, N: int, sm_count: int = 0):
     """-> ("ksplit_nobar"|"streamk"|"splitk"|"splitk_wide", cfg, arg) or None (use Marlin)."""
     if not any(lo <= M <= hi for lo, hi in _T.RANGES.get((K, N), ())):
         return None
@@ -229,12 +318,18 @@ def select(M: int, K: int, N: int):
         if kn is not None and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
             if K == 1280 and N == 8192 and M <= 4:
                 kn = 9
-            return ("ksplit_nobar", kn, 0)
+            if _ksplit_nobar_fits(kn, N, sm_count):
+                return ("ksplit_nobar", kn, 0)
         sp8 = SPLITK_M8.get((K, N))
         if sp8 is not None and os.environ.get("VLLM_DSV41_DENSE_SPLITK_M8", "1") == "1":
             return ("splitk",) + sp8
         e = TUNED.get((K, N))
-        return ("streamk",) + e if e else None
+        if e:
+            cfg, ctas = e
+            if sm_count > 0 and ctas > sm_count:
+                ctas = sm_count
+            return ("streamk", cfg, ctas)
+        return None
     if M <= 64 and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
         if M <= 16:
             kn = KSPLIT_NOBAR_M16.get((K, N))
@@ -246,7 +341,7 @@ def select(M: int, K: int, N: int):
             kn = KSPLIT_NOBAR_M48.get((K, N))
         else:
             kn = KSPLIT_NOBAR_M64.get((K, N))
-        if kn is not None:
+        if kn is not None and _ksplit_nobar_fits(kn, N, sm_count):
             return ("ksplit_nobar", kn, 0)
     tab, kind = (_T.SPLITK_TIERS, "splitk") if M <= 64 else (_T.SPLITK_WIDE_TIERS, "splitk_wide")
     for t in sorted(tab):
@@ -300,7 +395,7 @@ def try_apply(x: torch.Tensor, layer, size_n: int, size_k: int, bias):
         or x2.data_ptr() % 16
     ):
         return None
-    sel = select(M, size_k, size_n)
+    sel = select(M, size_k, size_n, _sm_count(x2.device))
     if sel is None:
         return None
     kind, cfg, arg = sel
@@ -372,13 +467,15 @@ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor
         if sw_quad is not None and hasattr(ops, "ksplit_nobarrier_swiglu"):
             idx = 0 if M <= 8 else (1 if M <= 16 else (2 if M <= 24 else 3))
             cfg_sw = sw_quad[idx]
-            if cfg_sw is not None:
+            if cfg_sw is not None and _ksplit_nobar_swiglu_fits(
+                cfg_sw, size_n, _sm_count(x2.device)
+            ):
                 out = torch.empty(M, half_n, dtype=torch.bfloat16, device=x2.device)
                 ops.ksplit_nobarrier_swiglu(x2, w, s, out, part, cfg_sw, float(limit))
                 return out.reshape(*x.shape[:-1], half_n)
         if M <= 8:
             return None
-    sel = select(M, size_k, size_n)
+    sel = select(M, size_k, size_n, _sm_count(x2.device))
     if sel is None:
         return None
     kind, cfg, arg = sel
@@ -417,7 +514,7 @@ def try_apply_split(
         or size_n1 % 64 != 0
     ):
         return None
-    sel = select(M, size_k, size_n)
+    sel = select(M, size_k, size_n, _sm_count(x2.device))
     if sel is None:
         return None
     kind, cfg, arg = sel
