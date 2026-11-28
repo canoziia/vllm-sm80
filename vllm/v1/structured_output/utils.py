@@ -53,15 +53,18 @@ def allocate_token_bitmask(num_rows: int, vocab_size: int) -> torch.Tensor:
         A contiguous, int32 CPU tensor initialized to allow every token.
 
     """
-    from vllm.utils.torch_utils import PIN_MEMORY
-
+    # Keep bitmask in ordinary pageable CPU memory: StructuredOutputManager
+    # runs in the CPU-only EngineCore process and immediately converts the
+    # bitmask via `.numpy()` for IPC to GPU workers. Using `pin_memory=True`
+    # here invokes `cudaHostAlloc`, which lazily initializes a ~500 MiB CUDA
+    # primary context on cuda:0 per EngineCore process and can trigger
+    # `CUDA_ERROR_OUT_OF_MEMORY` on tight-VRAM deployments.
     shape = (num_rows, (vocab_size + 31) // 32)
     return torch.full(
         shape,
         -1,
         dtype=torch.int32,
         device="cpu",
-        pin_memory=PIN_MEMORY,
     )
 
 
