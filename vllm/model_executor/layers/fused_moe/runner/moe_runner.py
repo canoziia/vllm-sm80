@@ -1157,6 +1157,11 @@ class MoERunner(MoERunnerInterface):
                         async_ep_hs_handle = None
 
             try:
+                is_ep_sp = (
+                    self.do_naive_dispatch_combine
+                    or self.moe_config.dp_size > 1
+                    or self.moe_config.is_sequence_parallel
+                )
                 pre_routed = None
                 if (
                     self.gate is not None
@@ -1164,17 +1169,12 @@ class MoERunner(MoERunnerInterface):
                     and can_local_fuse_route
                     and self.moe_config.pcp_size <= 1
                     and not self.routed_experts.quant_method.is_monolithic
-                    and 0 < hidden_states.shape[0] <= 48
+                    and 0 < hidden_states.shape[0] <= (48 if is_ep_sp else 16)
                 ):
                     from vllm.model_executor.layers.fused_moe import (
                         dsv4_mxfp4_decode as _dsv4_dec,
                     )
 
-                    is_ep_sp = (
-                        self.do_naive_dispatch_combine
-                        or self.moe_config.dp_size > 1
-                        or self.moe_config.is_sequence_parallel
-                    )
                     pre_routed = _dsv4_dec.try_fused_gate_topk_align(
                         hidden_states,
                         self.gate,
@@ -1205,7 +1205,11 @@ class MoERunner(MoERunnerInterface):
                 # If the Runner holds the gate, apply it after the stream sync,
                 # so it can run overlapped with the
                 # NOTE: in future PR, MoE runner will always hold the gate.
-                if self.gate is not None and pre_routed is None and hidden_states.shape[0] > 48:
+                if (
+                    self.gate is not None
+                    and pre_routed is None
+                    and hidden_states.shape[0] > (48 if is_ep_sp else 16)
+                ):
                     from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import (
                         fire_pending_mhc_coeff as _fire_mhc,
                     )

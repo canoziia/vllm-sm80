@@ -196,6 +196,11 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         wo_a and wo_b slices are 100% zero-copy contiguous views (0 extra HBM);
         only wq_b allocates a contiguous TP-local N-half (~21 MB/layer).
         """
+        if (
+            os.environ.get("VLLM_DSV41_YOCO_PREFILL_ONLY", "0") == "1"
+            or os.environ.get("VLLM_DSV41_TP_SLICED_DECODE", "1") == "0"
+        ):
+            return
         from vllm.distributed import (
             get_tensor_model_parallel_rank,
             get_tensor_model_parallel_world_size,

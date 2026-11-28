@@ -3,6 +3,7 @@
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
 import os
+import sys
 from functools import cache, partial
 from typing import TYPE_CHECKING, cast
 
@@ -123,18 +124,22 @@ def prepare_ampere_mhc(hidden_size: int) -> None:
     if supports(1, hidden_size, HC):
         prepare(dev_idx, hidden_size)
     # Pre-compile Ampere SparseMLA head_rows=16/32 CuTe DSL kernels before
-    # serving so first live decode at c=64/96/192 never hits a 9.5s JIT stall.
-    if os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "1") == "1":
+    # serving when HEAD32 is enabled (e.g. tp2_dp3_ep6) so first live decode at
+    # c=64/96/192 never hits a JIT stall. Skip on prefill-only instances and
+    # skip unused inverse_rope=False (V4-only) to avoid wasting host RAM.
+    if (
+        os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "0") == "1"
+        and os.environ.get("VLLM_DSV41_YOCO_PREFILL_ONLY", "0") != "1"
+    ):
         from ..specialized_decode.ampere.sparse_mla import (
             _merge_kernel,
             _partial_kernel,
         )
 
-        for ir in (False, True):
-            for hc in (False, True):
-                _partial_kernel(dev_idx, hc, 32, False, ir)
-                _partial_kernel(dev_idx, hc, 16, False, ir)
-            _merge_kernel(dev_idx, ir)
+        for hc in (False, True):
+            _partial_kernel(dev_idx, hc, 32, False, True)
+            _partial_kernel(dev_idx, hc, 16, False, True)
+        _merge_kernel(dev_idx, True)
 
 
 def _ampere_mhc(residual: torch.Tensor, norm_weight: torch.Tensor | None) -> bool:
@@ -466,11 +471,14 @@ def boundary_all_reduce(x: torch.Tensor) -> torch.Tensor:
     Lamport kernel for the rows it takes, else Copy-Engine PIX DMA, else NCCL."""
     if _ampere_all_reduce is not None and _ampere_all_reduce.supports(x):
         return _ampere_all_reduce(x)
-    from ..specialized_decode.ampere.ep_collectives import (
-        try_tp_dma_all_reduce_inplace,
+    _ep_mod = sys.modules.get(
+        "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.ep_collectives"
     )
-
-    if x.is_contiguous() and try_tp_dma_all_reduce_inplace(x):
+    if (
+        _ep_mod is not None
+        and x.is_contiguous()
+        and _ep_mod.try_tp_dma_all_reduce_inplace(x)
+    ):
         return x
     return get_tp_group().all_reduce(x)
 

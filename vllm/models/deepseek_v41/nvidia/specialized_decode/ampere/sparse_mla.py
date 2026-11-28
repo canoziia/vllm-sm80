@@ -1118,7 +1118,7 @@ def sparse_mla(
     elif (
         heads >= 32
         and ((heads == 32 and (tokens >= 16 or chunks >= 16)) or tokens >= 64)
-        and os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "1") == "1"
+        and os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "0") == "1"
     ):
         head_rows = 32
     else:
@@ -1154,12 +1154,15 @@ def sparse_mla(
         head_rows in (16, 32)
         and not v4_records
         and not torch.cuda.is_current_stream_capturing()
-        and os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "1") == "1"
+        and os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD32", "0") == "1"
     ):
-        # Pre-compile head_rows=16/32/64 for the active `inverse_rope` mode only
-        # (DeepSeek-V4.1 always passes cos_sin_cache -> inverse_rope=True; skipping
-        # unused inverse_rope=False saves ~3 GiB host RAM across 6 workers).
-        _warm_h64 = os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD64", "1") == "1"
+        # Pre-compile head_rows=16/32 (and 64 only when heads>=64) for the active
+        # `inverse_rope` mode only (DeepSeek-V4.1 always passes cos_sin_cache ->
+        # inverse_rope=True; skipping unused variants saves ~3 GiB host RAM).
+        _warm_h64 = (
+            heads >= 64
+            and os.environ.get("VLLM_DSV41_SPARSE_MLA_HEAD64", "1") == "1"
+        )
         for _hc in (False, True):
             _partial_kernel(device, _hc, 32, False, inverse_rope)
             _partial_kernel(device, _hc, 16, False, inverse_rope)
