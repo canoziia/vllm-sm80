@@ -29,6 +29,8 @@ Every rank makes the same calls, so all take the same path.
 
 from typing import TYPE_CHECKING, cast
 
+import os
+
 import torch
 
 from vllm.config import VllmConfig
@@ -72,6 +74,42 @@ def column_gathers_ready() -> bool:
     return bool(_gathers)
 
 
+def _is_amd_family_23() -> bool:
+    """Return True on AMD Family 23 (Zen/Zen2, e.g. EPYC 7002 Rome), where
+    cross-NBIO All-to-All PCIe posted writes suffer severe credit starvation."""
+    try:
+        vendor_amd = False
+        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("vendor_id") and "AuthenticAMD" in line:
+                    vendor_amd = True
+                elif line.startswith("cpu family"):
+                    fam = int(line.split(":", 1)[1].strip())
+                    return vendor_amd and fam == 23
+    except Exception:
+        pass
+    return False
+
+
+def _column_gather_max_row_bytes(topo: str) -> int | None:
+    """Optional per-row byte cap for `AmpereAllGather` (rows above this fall
+    back to NCCL `tensor_model_parallel_all_gather`).
+
+    Overridable via `VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES` (`0` =
+    no cap). Defaults to `64` on `pcie_node` + AMD Family 23 (EPYC Rome,
+    where All-to-All `lm_head` gathers collapse 10-14x), and uncapped on
+    EPYC Milan/Genoa (Family 25+) and other topologies where CuTe AllGather
+    outperforms NCCL Ring at c>=8.
+    """
+    raw = os.environ.get("VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES", "").strip()
+    if raw:
+        val = int(raw)
+        return val if val > 0 else None
+    if topo == "pcie_node" and _is_amd_family_23():
+        return 64
+    return None
+
+
 def init_column_gathers(row_bytes: list[int]) -> None:
     """Build the side-by-side all-gathers for rows of these sizes, up to
     topology-appropriate rows a call; sizes that are not whole 16-byte fragments
@@ -79,12 +117,10 @@ def init_column_gathers(row_bytes: list[int]) -> None:
     calls it with the same sizes."""
     group = get_tp_group()
     topo = ampere_peer_topology() or "pcie"
+    max_row_bytes = _column_gather_max_row_bytes(topo)
     for size in row_bytes:
         if size % FRAGMENT_BYTES == 0 and size not in _gathers:
-            # On cross-RC PCIe topologies (e.g., AMD EPYC Rome NODE), All-to-All
-            # AmpereAllGather for large lm_head rows (>64B) triggers NBIO
-            # posted-write credit starvation (10-14x slower than NCCL Ring).
-            if topo == "pcie_node" and size > 64:
+            if max_row_bytes is not None and size > max_row_bytes:
                 continue
             cap = default_ampere_ag_capacity(topo, size, MAX_ROWS)
             _gathers[size] = AmpereAllGather(
