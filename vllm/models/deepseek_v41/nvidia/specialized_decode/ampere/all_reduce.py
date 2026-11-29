@@ -3822,7 +3822,7 @@ def ampere_peer_topology() -> str | None:
     mode = 0
     if ok:
         mode = 2 if pcie_opt == "ring" else 1
-        if pcie_opt == "1":
+        if pcie_opt in ("1", "force"):
             phys_ids: list[int | str] = []
             for d in peer_devs:
                 try:
@@ -3838,7 +3838,14 @@ def ampere_peer_topology() -> str | None:
             switch_ok, worst_lvl = pcie_switch_connected_nvml(phys_ids)
             if worst_lvl is not None and not switch_ok:
                 topo_name = NVML_TOPO_NAMES.get(worst_lvl, f"level={worst_lvl}")
-                if world_size == 4:
+                if pcie_opt == "force":
+                    init_logger(__name__).info_once(
+                        "DSV41: VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=force requested on "
+                        "cross-RC PCIe (NVML topology=%s); keeping the PIX/PXB 'pcie' path. "
+                        "Use =1 or =ring to enable contention-free 'pcie_node' Ring+RecDouble.",
+                        topo_name,
+                    )
+                elif world_size == 4:
                     mode = 2
                     init_logger(__name__).info_once(
                         "DSV41: PCIe peers traverse CPU root complex (NVML topology=%s); "
