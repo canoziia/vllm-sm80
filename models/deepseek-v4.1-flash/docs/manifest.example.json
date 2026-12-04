@@ -1,0 +1,31 @@
+{
+ "version": 2,
+ "source": "checkpoint-direct",
+ "model_dir": "/models/<MODEL_DIR>",
+ "num_shards": "<NUM_SHARDS>",
+ "layers": {
+  "<ENGRAAM_LAYER_ID>": {
+   "dim": "<HEAD_DIM>",
+   "block_size": "<QUANT_BLOCK>",
+   "packed_fp4": false,
+   "total_rows": "<TOTAL_ROWS>",
+   "source_file": "<SAFETENSORS_FILE>",
+   "source_size": "<SOURCE_BYTES>",
+   "shards": [
+    {
+     "shard_id": 0,
+     "vocab_start": 0,
+     "vocab_end": "<VOCAB_END_0>",
+     "weight_file": "/models/<MODEL_DIR>/<SAFETENSORS_FILE>",
+     "scale_file": "/models/<MODEL_DIR>/<SAFETENSORS_FILE>",
+     "weight_exact_bytes": "<WEIGHT_BYTES_0>",
+     "scale_exact_bytes": "<SCALE_BYTES>",
+     "weight_byte_offset": "<WEIGHT_OFFSET_0>",
+     "scale_byte_offset": "<SCALE_OFFSET>",
+     "weight_file_bytes": "<WEIGHT_BYTES_0>",
+     "scale_file_bytes": "<SCALE_BYTES>"
+    }
+   ]
+  }
+ }
+}

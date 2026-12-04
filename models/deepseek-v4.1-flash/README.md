@@ -17,6 +17,11 @@ deployments for `deepseek-ai/DeepSeek-V4.1-Flash-1017` built directly on officia
   (`VLLM_ROUTER_MIN_PREFILL_TOKENS=1024` bypass + `VLLM_ROUTER_PREFILL_SJF=1`).
 - **Optional — 6x CMP 170HX PP6 (`compose.pp6.yml` / `.env.pp6.example`)**: `TP=1 x PP=6`
   (`7,7,7,7,7,5`, LMCache KV tier, CPU Engram offload).
+- **Optional — Engram SSD direct-I/O (`docs/engram-ssd-*.md`)**: read the Engram
+  (n-gram) table straight from the checkpoint safetensors (`O_DIRECT` + Linux AIO) instead of
+  materialising it into host RAM — ~137 GiB less host memory at ~-1..-5% single-stream decode.
+  Enable with `VLLM_DSV41_ENGRAM_STORAGE=ssd` + `VLLM_DSV41_ENGRAM_SHM_REGISTER=0`
+  (see `docs/deploy-env.example.yml`). Build the `native/dsv41_engram_ssd/` backend.
 - **Optional — 6x 80G SM80 High-Concurrency `TP=2 x DP=3 x EP=6` (`compose.dp3-ep6.yml` / `.env.dp3-ep6.example`)**:
   Backbone `TP=2 x DP=3 x EP=6` (`NI=2304, SP=True, round_robin`, `64` experts/GPU) + local PIX
   `TP=2 EP=1` DSpark (`NI=1152`), `192` concurrent requests (`64/DP`), shared `/mnt/engram-shm`
