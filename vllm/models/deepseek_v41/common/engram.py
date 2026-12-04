@@ -1571,6 +1571,9 @@ class DPSharedEngramStorage:
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
+        if getattr(self, "_ssd", None) is not None:
+            # Rows are read directly from the checkpoint files.
+            return
         if self.group.rank_in_group == 0:
             _engram_head_shard_weight_loader(param, loaded_weight)
         # Read order may differ across ranks. Equal load counts ensure all shared
@@ -1737,6 +1740,9 @@ class ParallelEngramEmbedding(nn.Module):
             raise RuntimeError("Engram CPU offload requires UVA support")
         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
         self._view_src: tuple[int, int] | None = None
+        # Direct-I/O table (VLLM_DSV41_ENGRAM_STORAGE=ssd): rows are read
+        # straight from the checkpoint files instead of a host table.
+        self._ssd = None
         self.num_embeddings = num_embeddings
         self.dim = dim
         self.block_size = block_size
@@ -1980,6 +1986,35 @@ class ParallelEngramEmbedding(nn.Module):
         TP2 Prefill) map ``PROT_READ`` without CUDA registration and read via
         C++ ``engram_cpu_gather_*_multi`` -> pinned staging -> async H2D DMA.
         """
+        if os.environ.get("VLLM_DSV41_ENGRAM_STORAGE", "") == "ssd":
+            from .engram_ssd import EngramSSD
+
+            max_tokens = (
+                get_current_vllm_config().scheduler_config.max_num_batched_tokens
+            )
+            self._ssd = EngramSSD(
+                manifest_path=str(Path(shm_dir) / "manifest.json"),
+                layer_id=int(self.layer_id),
+                vocab_start=self.vocab_start_idx,
+                vocab_end=self.vocab_end_idx,
+                dim=self.dim,
+                block_size=self.block_size,
+                max_rows=max_tokens * self.part_n_hash_cols * self.dp_size,
+                cache_gib=float(
+                    os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")
+                ),
+            )
+            logger.info(
+                "Engram SSD enabled for layer %s (vocab %d..%d, cache %.1f GiB)",
+                self.layer_id,
+                self.vocab_start_idx,
+                self.vocab_end_idx,
+                float(os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")),
+            )
+            return (
+                torch.empty(0, self.row_bytes, dtype=weight_dtype),
+                torch.empty(0, scale_dim, dtype=torch.uint8),
+            )
         if self.part_num_embeddings == 0:
             self._shm_preloaded = True
             self._shm_cpu_only = False
@@ -2279,6 +2314,8 @@ class ParallelEngramEmbedding(nn.Module):
         return self.cpu_offload and self._packed is None
 
     def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._ssd is not None:
+            raise RuntimeError("Engram SSD tables have no host storage")
         if self._shared_memory is not None:
             return self._shared_memory.get_views(self.weight, self.weight_scale_inv)
         if not self.cpu_offload:
@@ -2633,6 +2670,16 @@ class ParallelEngramEmbedding(nn.Module):
 
         `background` limits the grid to leave SMs for concurrent work.
         """
+        if self._ssd is not None:
+            # Direct O_DIRECT + AIO gather; the host only enqueues and the
+            # compute stream waits on an event, so this is safe to call right
+            # before a decode-graph replay. `indices` carries all TP heads;
+            # keep only this rank's columns before reading the table.
+            cols = indices[
+                :, self.head_start : self.head_start + self.local_valid_heads
+            ]
+            self._ssd.lookup(cols, out.flatten(0, 1))
+            return
         if self.packed_fp4 and out.dtype == torch.uint8:
             raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
         rows = indices.shape[0] * self.part_n_hash_cols
