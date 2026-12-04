@@ -228,7 +228,7 @@ fi
 # compiled *.so extensions, vllm_flash_attn, and vllm-rs inside $BASE_IMAGE).
 cp -a "$WORKDIR/source/vllm" "$WORKDIR/context/vllm"
 rm -f "$WORKDIR/context/vllm/_version.py"
-for nat in dsv4_moe dsv41_indexer dsv41_dense_mxfp8 dsv41_engram_cpu dsv41_swa dsv41_r2 dsv41_pcie_dma; do
+for nat in dsv4_moe dsv41_indexer dsv41_dense_mxfp8 dsv41_engram_cpu dsv41_engram_ssd dsv41_swa dsv41_r2 dsv41_pcie_dma; do
   cp -a "$MODEL_DIR/native/$nat" "$WORKDIR/context/$nat"
 done
 INTEGRATION_REVISION=$(git -C "$REPO_ROOT" rev-parse HEAD)
@@ -298,6 +298,11 @@ COPY dsv41_engram_cpu/ /tmp/dsv41_engram_cpu/
 RUN bash /tmp/dsv41_engram_cpu/build.sh $VLLM_PKG_DIR/models/deepseek_v41/common \\
     && rm -rf /tmp/dsv41_engram_cpu \\
     && test -f $VLLM_PKG_DIR/models/deepseek_v41/common/_dsv41_engram_cpu.so \\
+    && python3 -m compileall -f -q $VLLM_PKG_DIR
+COPY dsv41_engram_ssd/ /tmp/dsv41_engram_ssd/
+RUN bash /tmp/dsv41_engram_ssd/build.sh $VLLM_PKG_DIR/models/deepseek_v41/common \\
+    && rm -rf /tmp/dsv41_engram_ssd \\
+    && test -f $VLLM_PKG_DIR/models/deepseek_v41/common/libdsv41_cuda.so \\
     && python3 -m compileall -f -q $VLLM_PKG_DIR
 CONTAINERFILE
 
