@@ -1,0 +1,29 @@
+# Engram SSD direct-I/O — env example
+
+Compose `environment:` fragment for the SSD direct-I/O Engram path. These are the
+only switches; see `../docs/engram-ssd-integration.md` (Chinese original) and the
+English summary in `README.md`.
+
+```yaml
+      # —— Engram SSD direct-I/O ——
+      VLLM_DSV41_ENGRAM_STORAGE: "ssd"
+      VLLM_DSV41_ENGRAM_SHM_REGISTER: "0"
+      VLLM_DSV41_ENGRAM_SHM_DIR: "/mnt/engram-shm"
+      VLLM_DSV41_ENGRAM_SSD_CACHE_GIB: "8"
+      VLLM_DSV41_ENGRAM_SSD_LIB: "/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v41/common/libdsv41_cuda.so"
+```
+
+> The `VLLM_DSV41_ENGRAM_SHM_DIR` holds only `manifest.json` (a few KiB, pointing
+> at checkpoint byte offsets). Do **not** materialise the full table into RAM: the
+> manifest `"source": "checkpoint-direct"` lets the backend read rows straight
+> from the safetensors file. See `manifest.example.json`.
+
+## Volume mounts
+
+```yaml
+    volumes:
+      # manifest directory (read-only)
+      - ${ENGRAM_SHM_PATH:-/mnt/engram-shm}:/mnt/engram-shm:ro
+      # checkpoint weights (already on disk; rows are read in place)
+      - ${MODEL_HOST_DIR:-/mnt/models}/${MODEL_DIR:-<MODEL_DIR>}:/models/${MODEL_DIR:-<MODEL_DIR>}
+```
