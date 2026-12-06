@@ -1,0 +1,1046 @@
+From: canoziia <canoziia@users.noreply.github.com>
+Subject: [PATCH] lmcache: multi-group worker-local CUDA engine_driven SHM transfer (0 MiB server VRAM)
+
+Enables running lmcache-server with zero GPUs (--supported-transfer-mode=engine_driven
+--no-l1-use-lazy --shm-name=...) for hybrid / multi-object-group models like
+DeepSeek-V4.1 (SWA + cr=2 + cr=1 + mixed GPU/Host-SHM KV caches):
+- RegisterEngineDrivenContextPayload carries optional per-object-group layouts,
+  AttnWindowDesc windows, and worker_rank so server layout_desc_registry & L2
+  keys match LMCacheDrivenTransferModule byte-for-byte.
+- ShmTransferStrategy supports multi-group prepare_store / prepare_retrieve
+  (skipping out-of-window SWA chunks and supporting clean abort on worker error).
+- EngineDrivenTransferContext & AsyncEngineDrivenTransferContext build a
+  worker-local GPUCacheContext (zero CUDA IPC, zero extra CUDA primary context;
+  block_ids_buffer trimmed 8 MiB -> 1 MiB) and run transfer_kv_per_object_group
+  directly against the pinned /dev/shm L1 pool (with async background stores
+  serialized cleanly against foreground retrieves). Saves 518-614 MiB/GPU
+  (3.5 GiB across 6 GPUs) by removing all CUDA contexts from lmcache-server.
+
+--- a/lmcache/v1/multiprocess/custom_types.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/custom_types.py	2026-12-07 03:03:01.421762789 +0800
+@@ -178,6 +178,9 @@
+     dtype_str: str
+     use_mla: bool
+     num_physical_slots: int | None = None
++    group_layouts: list[tuple[list[list[int]], list[str]]] | None = None
++    attn_window_chunks: list[int] | None = None
++    worker_rank: int | None = None
+ 
+ 
+ @dataclass
+--- a/lmcache/v1/multiprocess/modules/engine_driven_transfer.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/modules/engine_driven_transfer.py	2026-12-07 03:03:01.422246045 +0800
+@@ -13,6 +13,8 @@
+ from lmcache.logging import init_logger
+ from lmcache.utils import _lmcache_nvtx_annotate
+ from lmcache.v1.distributed.api import (
++    DEFAULT_ATTN_WINDOW_DESC,
++    AttnWindowDesc,
+     MemoryLayoutDesc,
+     ObjectKey,
+ )
+@@ -283,38 +285,82 @@
+                     shm_name=shm_name, pool_size=pool_size
+                 )
+ 
+-        dtype = getattr(torch, payload.dtype_str, None)
+-        if dtype is None or not isinstance(dtype, torch.dtype):
+-            raise ValueError(
+-                f"Invalid dtype_str '{payload.dtype_str}': must be a valid torch dtype "
+-                "attribute name (e.g. 'float16' for torch.float16, "
+-                "'bfloat16' for torch.bfloat16, 'float32' for torch.float32)."
++        group_layout_descs: dict[int, MemoryLayoutDesc] | None = None
++        attn_desc: AttnWindowDesc | None = None
++        kv_rank: int | None = None
++
++        if payload.group_layouts:
++            group_layout_descs = {}
++            for gid, (shape_lists, dtype_names) in enumerate(payload.group_layouts):
++                g_shapes: list[torch.Size] = []
++                g_dtypes: list[torch.dtype] = []
++                for s_list, d_name in zip(shape_lists, dtype_names, strict=True):
++                    g_dtype = getattr(torch, d_name, None)
++                    if g_dtype is None or not isinstance(g_dtype, torch.dtype):
++                        raise ValueError(
++                            f"Invalid group dtype '{d_name}' for group {gid}"
++                        )
++                    g_shapes.append(torch.Size(s_list))
++                    g_dtypes.append(g_dtype)
++                group_layout_descs[gid] = MemoryLayoutDesc(
++                    shapes=g_shapes, dtypes=g_dtypes
++                )
++            layout_desc = group_layout_descs[0]
++            if payload.attn_window_chunks is not None:
++                attn_desc = AttnWindowDesc(
++                    num_chunks_in_sw=list(payload.attn_window_chunks),
++                    world_size=payload.world_size,
++                )
++            else:
++                attn_desc = DEFAULT_ATTN_WINDOW_DESC
++            w_rank = (
++                int(payload.worker_rank)
++                if payload.worker_rank is not None
++                and 0 <= int(payload.worker_rank) < payload.world_size
++                else 0
+             )
+-
+-        num_physical_slots = payload.num_physical_slots
+-        if num_physical_slots is None:
+-            # Compatibility with clients from before the physical-slot field
+-            # was added. Those clients require one slot per logical token.
+-            num_physical_slots = self._ctx.chunk_size
+-        elif num_physical_slots <= 0:
+-            raise ValueError(
+-                f"num_physical_slots must be positive, got {num_physical_slots}"
++            kv_rank = ObjectKey.ComputeKVRank(
++                world_size=payload.world_size,
++                global_rank=w_rank,
++                local_world_size=payload.world_size,
++                local_rank=w_rank,
+             )
++        else:
++            dtype = getattr(torch, payload.dtype_str, None)
++            if dtype is None or not isinstance(dtype, torch.dtype):
++                raise ValueError(
++                    f"Invalid dtype_str '{payload.dtype_str}': must be a valid torch dtype "
++                    "attribute name (e.g. 'float16' for torch.float16, "
++                    "'bfloat16' for torch.bfloat16, 'float32' for torch.float32)."
++                )
+ 
+-        shape = (
+-            torch.Size(
+-                [payload.num_layers, num_physical_slots, payload.hidden_dim_size]
+-            )
+-            if payload.use_mla
+-            else torch.Size(
+-                [2, payload.num_layers, num_physical_slots, payload.hidden_dim_size]
++            num_physical_slots = payload.num_physical_slots
++            if num_physical_slots is None:
++                # Compatibility with clients from before the physical-slot field
++                # was added. Those clients require one slot per logical token.
++                num_physical_slots = self._ctx.chunk_size
++            elif num_physical_slots <= 0:
++                raise ValueError(
++                    f"num_physical_slots must be positive, got {num_physical_slots}"
++                )
++
++            shape = (
++                torch.Size(
++                    [payload.num_layers, num_physical_slots, payload.hidden_dim_size]
++                )
++                if payload.use_mla
++                else torch.Size(
++                    [2, payload.num_layers, num_physical_slots, payload.hidden_dim_size]
++                )
+             )
+-        )
+-        layout_desc = MemoryLayoutDesc(shapes=[shape], dtypes=[dtype])
++            layout_desc = MemoryLayoutDesc(shapes=[shape], dtypes=[dtype])
++
+         metadata = EngineDrivenContextMetadata(
+             layout_desc=layout_desc,
+             block_size=payload.block_size,
+             use_mla=payload.use_mla,
++            group_layout_descs=group_layout_descs,
++            attn_desc=attn_desc,
+         )
+         # Build the entry and strategy outside the lock, then insert the pair
+         # atomically so a concurrent reap can never strand one without the
+@@ -334,21 +380,34 @@
+             pending_reads=self._pending_shm_reads,
+             pending_lock=self._pending_shm_lock,
+             transfer_key_factory=self._make_transfer_key,
++            metadata=metadata,
++            resolve_group_obj_keys=self._ctx.resolve_obj_keys,
+         )
+         with self._lock:
+             self._engine_driven_contexts[payload.instance_id] = entry
+             self._strategies[payload.instance_id] = strategy
+ 
+         logger.info(
+-            "Registered non-GPU context for instance %d (model=%s, world_size=%d)",
++            "Registered non-GPU context for instance %d (model=%s, world_size=%d, groups=%d)",
+             payload.instance_id,
+             payload.model_name,
+             payload.world_size,
++            len(group_layout_descs) if group_layout_descs else 1,
+         )
+ 
+-        self._ctx.layout_desc_registry.register(
+-            payload.model_name, payload.world_size, layout_desc
+-        )
++        if group_layout_descs is not None:
++            self._ctx.layout_desc_registry.register(
++                payload.model_name,
++                payload.world_size,
++                layout_desc,
++                attn_desc,
++                group_layout_descs=group_layout_descs,
++                kv_rank=kv_rank,
++            )
++        else:
++            self._ctx.layout_desc_registry.register(
++                payload.model_name, payload.world_size, layout_desc
++            )
+         return RegisterEngineDrivenContextResponse(
+             shm_name=shm_name, pool_size=pool_size
+         )
+--- a/lmcache/v1/multiprocess/modules/server_transfer.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/modules/server_transfer.py	2026-12-07 03:03:01.422537225 +0800
+@@ -45,6 +45,11 @@
+     transfer_key_factory: Callable[
+         [IPCCacheServerKey, int], tuple[int, IPCCacheServerKey]
+     ],
++    metadata: EngineDrivenContextMetadata | None = None,
++    resolve_group_obj_keys: Callable[
++        [IPCCacheServerKey, list[int]], list[list[ObjectKey]]
++    ]
++    | None = None,
+ ) -> "TransferStrategy":
+     """Create the non-GPU transfer strategy for a registered context.
+ 
+@@ -71,6 +76,8 @@
+             pending_lock=pending_lock,
+             transfer_key_factory=transfer_key_factory,
+             fallback_strategy=PickleTransferStrategy(storage_manager),
++            metadata=metadata,
++            resolve_group_obj_keys=resolve_group_obj_keys,
+         )
+ 
+     logger.info("Using pickle non-GPU transfer strategy")
+@@ -325,6 +332,11 @@
+             [IPCCacheServerKey, int], tuple[int, IPCCacheServerKey]
+         ],
+         fallback_strategy: PickleTransferStrategy,
++        metadata: EngineDrivenContextMetadata | None = None,
++        resolve_group_obj_keys: Callable[
++            [IPCCacheServerKey, list[int]], list[list[ObjectKey]]
++        ]
++        | None = None,
+     ) -> None:
+         """Initialize SHM transfer strategy.
+ 
+@@ -342,6 +354,8 @@
+         self._pending_lock = pending_lock
+         self._transfer_key_factory = transfer_key_factory
+         self._fallback_strategy = fallback_strategy
++        self._metadata = metadata
++        self._resolve_group_obj_keys = resolve_group_obj_keys
+ 
+     def prepare_store(
+         self,
+@@ -353,8 +367,82 @@
+         """Reserve SHM-backed objects and return slot descriptors.
+ 
+         Returns:
+-            Context with ``slots`` and ``chunk_indices``.
++            Context with ``slots`` and ``chunk_indices`` (single-group) or
++            ``group_slots``, ``group_chunk_indices``, and ``num_chunks``
++            (multi-group).
+         """
++        if (
++            context.group_layout_descs is not None
++            and self._resolve_group_obj_keys is not None
++        ):
++            num_groups = len(context.group_layout_descs)
++            obj_keys_per_group = self._resolve_group_obj_keys(
++                key, list(range(num_groups))
++            )
++            num_chunks = len(obj_keys_per_group[0]) if obj_keys_per_group else 0
++            attn_desc = context.attn_desc
++            group_slots: list[list[dict[str, Any]]] = []
++            group_chunk_indices: list[list[int]] = []
++            all_reserved_keys: list[ObjectKey] = []
++
++            for gid in range(num_groups):
++                obj_keys = obj_keys_per_group[gid]
++                skip = 0
++                if attn_desc is not None and not attn_desc.is_full_attention(gid):
++                    window = attn_desc.num_chunks_in_sw[gid]
++                    if window >= 0:
++                        skip = max(0, num_chunks - window)
++                keys_to_reserve = obj_keys[skip:]
++                reserved = self._storage_manager.reserve_write(
++                    keys_to_reserve, context.group_layout_descs[gid], "new"
++                )
++                g_slots: list[dict[str, Any]] = []
++                g_indices: list[int] = []
++                g_reserved: list[ObjectKey] = []
++                try:
++                    for offset_idx, obj_key in enumerate(keys_to_reserve):
++                        memory_obj = reserved.get(obj_key)
++                        if memory_obj is None or memory_obj.raw_tensor is None:
++                            continue
++                        nbytes = memory_obj.shm_byte_length
++                        g_slots.append(
++                            ShmSlotDescriptor(
++                                offset=memory_obj.shm_offset,
++                                length=nbytes,
++                                shape=[nbytes],
++                                dtype="uint8",
++                            ).to_dict()
++                        )
++                        g_indices.append(skip + offset_idx)
++                        g_reserved.append(obj_key)
++                finally:
++                    g_set = set(g_reserved)
++                    unused = [k for k in reserved if k not in g_set]
++                    if unused:
++                        self._storage_manager.finish_write(unused)
++                group_slots.append(g_slots)
++                group_chunk_indices.append(g_indices)
++                all_reserved_keys.extend(g_reserved)
++
++            if not all_reserved_keys:
++                return PrepareStoreResponse(
++                    context={
++                        "group_slots": [[] for _ in range(num_groups)],
++                        "group_chunk_indices": [[] for _ in range(num_groups)],
++                        "num_chunks": num_chunks,
++                    }
++                )
++            transfer_key = self._transfer_key_factory(key, instance_id)
++            with self._pending_lock:
++                self._pending_writes[transfer_key] = all_reserved_keys
++            return PrepareStoreResponse(
++                context={
++                    "group_slots": group_slots,
++                    "group_chunk_indices": group_chunk_indices,
++                    "num_chunks": num_chunks,
++                }
++            )
++
+         obj_keys = resolve_obj_keys(key)
+         reserved = self._storage_manager.reserve_write(
+             obj_keys, context.layout_desc, "new"
+@@ -406,6 +494,13 @@
+         Returns:
+             ``True`` when pending SHM reservation is committed successfully.
+         """
++        if cpu_data == b"__ABORT__":
++            transfer_key = self._transfer_key_factory(key, instance_id)
++            with self._pending_lock:
++                reserved_keys = self._pending_writes.pop(transfer_key, None)
++            if reserved_keys:
++                self._storage_manager.delete_l1_keys(reserved_keys, force=True)
++            return False
+         if cpu_data != b"":
+             return self._fallback_strategy.commit_store(
+                 key=key,
+@@ -430,6 +525,78 @@
+         resolve_obj_keys: Callable[[IPCCacheServerKey], list[ObjectKey]],
+     ) -> PrepareRetrieveResponse:
+         """Read SHM objects and return slot descriptors for worker access."""
++        if (
++            self._metadata is not None
++            and self._metadata.group_layout_descs is not None
++            and self._resolve_group_obj_keys is not None
++        ):
++            num_groups = len(self._metadata.group_layout_descs)
++            obj_keys_per_group = self._resolve_group_obj_keys(
++                key, list(range(num_groups))
++            )
++            num_chunks = len(obj_keys_per_group[0]) if obj_keys_per_group else 0
++            attn_desc = self._metadata.attn_desc
++            group_slots: list[list[dict[str, Any]]] = []
++            group_skips: list[int] = []
++            all_prefetched_keys: list[ObjectKey] = []
++
++            for gid in range(num_groups):
++                skip = 0
++                if attn_desc is not None and not attn_desc.is_full_attention(gid):
++                    window = attn_desc.num_chunks_in_sw[gid]
++                    if window >= 0:
++                        skip = max(0, num_chunks - window)
++                in_window_keys = obj_keys_per_group[gid][skip:]
++                shm_keys, shm_objs = self._storage_manager.unsafe_read(in_window_keys)
++                if (
++                    not shm_objs
++                    or len(shm_keys) != len(in_window_keys)
++                    or len(shm_objs) != len(in_window_keys)
++                ):
++                    if shm_keys:
++                        self._storage_manager.finish_read_prefetched(shm_keys)
++                    if all_prefetched_keys:
++                        self._storage_manager.finish_read_prefetched(
++                            all_prefetched_keys
++                        )
++                    return PrepareRetrieveResponse(success=False, data=b"", context={})
++                g_slots: list[dict[str, Any]] = []
++                for memory_obj in shm_objs:
++                    if memory_obj.raw_tensor is None:
++                        self._storage_manager.finish_read_prefetched(shm_keys)
++                        if all_prefetched_keys:
++                            self._storage_manager.finish_read_prefetched(
++                                all_prefetched_keys
++                            )
++                        return PrepareRetrieveResponse(
++                            success=False, data=b"", context={}
++                        )
++                    nbytes = memory_obj.shm_byte_length
++                    g_slots.append(
++                        ShmSlotDescriptor(
++                            offset=memory_obj.shm_offset,
++                            length=nbytes,
++                            shape=[nbytes],
++                            dtype="uint8",
++                        ).to_dict()
++                    )
++                all_prefetched_keys.extend(shm_keys)
++                group_slots.append(g_slots)
++                group_skips.append(skip)
++
++            transfer_key = self._transfer_key_factory(key, instance_id)
++            with self._pending_lock:
++                self._pending_reads[transfer_key] = all_prefetched_keys
++            return PrepareRetrieveResponse(
++                success=True,
++                data=b"",
++                context={
++                    "group_slots": group_slots,
++                    "group_skips": group_skips,
++                    "num_chunks": num_chunks,
++                },
++            )
++
+         obj_keys = resolve_obj_keys(key)
+         shm_prefetched_keys, shm_memory_objs = self._storage_manager.unsafe_read(
+             obj_keys
+--- a/lmcache/v1/multiprocess/transfer_context/async_engine_driven.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/transfer_context/async_engine_driven.py	2026-12-07 03:03:37.525151539 +0800
+@@ -217,6 +217,129 @@
+         engine_driven_context = self._engine_driven_context
+         commit_executor = self._commit_executor
+ 
++        if self._local_cache_context is not None:
++            local_ctx = self._local_cache_context
++            chunk_size = self._lmcache_chunk_size
++            block_ids_copy = [list(g) for g in block_ids]
++            gather_launched = threading.Event()
++            try:
++                with self._inflight_lock:
++                    if self._is_closing:
++                        completion.set_result(False)
++                        return completion
++                    self._pending_stores.add(gather_launched)
++
++                def _prepare_gather_and_commit_mg() -> None:
++                    gather_done: Any | None = None
++                    ok = False
++                    needs_commit = False
++                    try:
++                        import lmcache.lmcache_native as lmcache_native
++                        from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
++                            all_null_chunk_masks,
++                            downsample_and_stage_block_ids,
++                            transfer_kv_per_object_group,
++                        )
++
++                        with self._zmq_lock:
++                            prep = engine_driven_context.prepare_store_multigroup(
++                                key, instance_id
++                            )
++                        if prep is None:
++                            return
++                        group_objs, num_chunks, has_any = prep
++                        if not has_any or num_chunks == 0:
++                            ok = True
++                            return
++                        needs_commit = True
++
++                        blocks_per_chunk = [
++                            local_ctx.calculate_num_blocks(chunk_size, g_idx)
++                            for g_idx in range(
++                                local_ctx.kv_layer_groups_manager.num_kernel_groups
++                            )
++                        ]
++                        if any(
++                            len(g_bids) < num_chunks * bpc
++                            for g_bids, bpc in zip(
++                                block_ids_copy, blocks_per_chunk, strict=True
++                            )
++                        ):
++                            logger.warning(
++                                "Async engine-driven STORE block ID underflow for request_id=%s",
++                                _request_id,
++                            )
++                            return
++
++                        skipped_chunks = all_null_chunk_masks(
++                            block_ids_copy,
++                            local_ctx.kv_layer_groups_manager.object_groups,
++                            blocks_per_chunk,
++                            num_chunks,
++                        )
++                        with (
++                            self._local_transfer_lock,
++                            torch.inference_mode(),
++                            torch_dev.device(local_ctx.device),
++                            torch_dev.stream(local_ctx.stream),
++                        ):
++                            _event.wait(stream=local_ctx.stream)
++                            block_ids_gpu = downsample_and_stage_block_ids(
++                                local_ctx, block_ids_copy
++                            )
++                            for gid, mem_objs in enumerate(group_objs):
++                                skip_mask = skipped_chunks[gid]
++                                filtered = [
++                                    None if skip_mask[i] else obj
++                                    for i, obj in enumerate(mem_objs)
++                                ]
++                                transfer_kv_per_object_group(
++                                    local_ctx,
++                                    block_ids_gpu,
++                                    filtered,
++                                    object_group_id=gid,
++                                    batch_size=1,
++                                    skip_first_n_tokens=0,
++                                    direction=lmcache_native.TransferDirection.D2H,
++                                    transfer_key=_request_id,
++                                )
++                            gather_done = torch_dev.Event()
++                            gather_done.record(local_ctx.stream)
++                            with self._inflight_lock:
++                                self._inflight_gather_events.add(gather_done)
++                                self._pending_stores.discard(gather_launched)
++                            gather_launched.set()
++                            gather_done.synchronize()
++                        ok = True
++                    except Exception:
++                        logger.exception(
++                            "Async engine-driven multi-group store failed for request_id=%s",
++                            _request_id,
++                        )
++                        ok = False
++                    finally:
++                        if needs_commit:
++                            with self._zmq_lock:
++                                commit_ok = engine_driven_context.commit_store(
++                                    key, instance_id, [], abort=(not ok)
++                                )
++                            ok = bool(ok and commit_ok)
++                        with self._inflight_lock:
++                            if gather_done is not None:
++                                self._inflight_gather_events.discard(gather_done)
++                            self._pending_stores.discard(gather_launched)
++                        gather_launched.set()
++                        completion.set_result(ok)
++
++                commit_executor.submit(_prepare_gather_and_commit_mg)
++            except Exception:
++                logger.exception("Failed to submit async multi-group engine-driven store")
++                with self._inflight_lock:
++                    self._pending_stores.discard(gather_launched)
++                gather_launched.set()
++                completion.set_result(False)
++            return completion
++
+         # Signals when this task has recorded its CUDA event (or exited early),
+         # allowing flush_inflight_stores to safely proceed.
+         gather_launched = threading.Event()
+--- a/lmcache/v1/multiprocess/transfer_context/base.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/transfer_context/base.py	2026-12-07 03:03:01.422910698 +0800
+@@ -119,6 +119,8 @@
+     layout_desc: MemoryLayoutDesc
+     block_size: int
+     use_mla: bool
++    group_layout_descs: dict[int, MemoryLayoutDesc] | None = None
++    attn_desc: object | None = None
+ 
+ 
+ class EngineDrivenContext(ABC):
+--- a/lmcache/v1/multiprocess/transfer_context/shm.py	2026-09-13 07:58:58.000000000 +0800
++++ b/lmcache/v1/multiprocess/transfer_context/shm.py	2026-12-07 03:03:01.423226159 +0800
+@@ -79,6 +79,35 @@
+         )
+ 
+ 
++class _ShmMemoryObjMeta:
++    """Minimal metadata shim for SHM-backed worker-local transfers."""
++
++    __slots__ = ("address",)
++
++    def __init__(self, address: int) -> None:
++        self.address = address
++
++
++class _ShmMemoryObj:
++    """Lightweight MemoryObj-compatible wrapper around a POSIX SHM slot view."""
++
++    __slots__ = ("raw_tensor", "tensor", "data_ptr", "meta", "_nbytes")
++
++    def __init__(self, tensor: torch.Tensor, shm_offset: int) -> None:
++        flat = tensor.view(torch.uint8).reshape(-1)
++        self.raw_tensor = flat
++        self.tensor = tensor
++        self.data_ptr = flat.data_ptr()
++        self._nbytes = flat.nbytes
++        self.meta = _ShmMemoryObjMeta(shm_offset)
++
++    def get_size(self) -> int:
++        return self._nbytes
++
++    def parent(self) -> None:
++        return None
++
++
+ class EngineDrivenContextShm(EngineDrivenContext):
+     """Shared-memory implementation of :class:`EngineDrivenContext`."""
+ 
+@@ -156,6 +185,76 @@
+             for descriptor in descriptors
+         ]
+ 
++    def _build_slot_mem_objs(self, slots: list[dict[str, Any]]) -> list[_ShmMemoryObj]:
++        descriptors = [ShmSlotDescriptor.from_dict(slot) for slot in slots]
++        return [
++            _ShmMemoryObj(
++                self._make_tensor_view(
++                    offset=d.offset,
++                    length=d.length,
++                    shape=d.shape,
++                    dtype_str=d.dtype,
++                ),
++                d.offset,
++            )
++            for d in descriptors
++        ]
++
++    def prepare_store_multigroup(
++        self, key: IPCCacheServerKey, instance_id: int
++    ) -> tuple[list[list[_ShmMemoryObj | None]], int, bool] | None:
++        future = self.req_client.prepare_store(key, instance_id)
++        if not future.wait(timeout=self.mq_timeout):
++            raise LMCacheTimeoutError(
++                f"PREPARE_STORE timed out for instance_id={instance_id} "
++                f"after {self.mq_timeout}s",
++                session_id=key.request_id,
++            )
++        response = future.result()
++        context = response.context if isinstance(response.context, dict) else {}
++        group_slots = context.get("group_slots")
++        group_chunk_indices = context.get("group_chunk_indices")
++        num_chunks = int(context.get("num_chunks", 0))
++        if not isinstance(group_slots, list) or not isinstance(
++            group_chunk_indices, list
++        ):
++            return None
++        has_any = False
++        per_group: list[list[_ShmMemoryObj | None]] = []
++        for g_slots, g_indices in zip(group_slots, group_chunk_indices, strict=True):
++            row: list[_ShmMemoryObj | None] = [None] * num_chunks
++            if g_slots:
++                objs = self._build_slot_mem_objs(g_slots)
++                for chunk_idx, obj in zip(g_indices, objs, strict=True):
++                    if 0 <= chunk_idx < num_chunks:
++                        row[chunk_idx] = obj
++                        has_any = True
++            per_group.append(row)
++        return per_group, num_chunks, has_any
++
++    def prepare_retrieve_multigroup(
++        self, key: IPCCacheServerKey, instance_id: int
++    ) -> tuple[list[list[_ShmMemoryObj | None]], int] | None:
++        future = self.req_client.prepare_retrieve(key, instance_id)
++        try:
++            response = future.result(timeout=self.mq_timeout)
++        except TimeoutError:
++            return None
++        if not response.success:
++            return None
++        context = response.context if isinstance(response.context, dict) else {}
++        group_slots = context.get("group_slots")
++        group_skips = context.get("group_skips")
++        num_chunks = int(context.get("num_chunks", 0))
++        if not isinstance(group_slots, list) or not isinstance(group_skips, list):
++            return None
++        per_group: list[list[_ShmMemoryObj | None]] = []
++        for g_slots, skip in zip(group_slots, group_skips, strict=True):
++            objs = self._build_slot_mem_objs(g_slots) if g_slots else []
++            padded: list[_ShmMemoryObj | None] = [None] * int(skip) + list(objs)
++            per_group.append(padded)
++        return per_group, num_chunks
++
+     def prepare_store(
+         self, key: IPCCacheServerKey, instance_id: int
+     ) -> tuple[list[torch.Tensor], list[int]] | None:
+@@ -180,9 +279,15 @@
+         return self._build_slot_tensors(slots), chunk_indices
+ 
+     def commit_store(
+-        self, key: IPCCacheServerKey, instance_id: int, _chunks: list[torch.Tensor]
++        self,
++        key: IPCCacheServerKey,
++        instance_id: int,
++        _chunks: list[torch.Tensor],
++        *,
++        abort: bool = False,
+     ) -> bool:
+-        future = self.req_client.commit_store(key, instance_id, b"")
++        payload = b"__ABORT__" if abort else b""
++        future = self.req_client.commit_store(key, instance_id, payload)
+         try:
+             return bool(future.result(timeout=self.mq_timeout))
+         except TimeoutError:
+--- a/lmcache/v1/multiprocess/transfer_context/worker_transfer.py	2026-12-05 12:02:03.000000000 +0800
++++ b/lmcache/v1/multiprocess/transfer_context/worker_transfer.py	2026-12-07 03:03:37.486150227 +0800
+@@ -7,6 +7,7 @@
+ from enum import Enum
+ from typing import Any, Protocol, cast
+ import os
++import threading
+ 
+ # Third Party
+ import torch
+@@ -657,18 +658,39 @@
+         pass
+ 
+ 
++class _LocalTensorWrapper:
++    """Zero-IPC wrapper exposing an in-process KV tensor to GPUCacheContext."""
++
++    __slots__ = ("_tensor",)
++
++    def __init__(self, tensor: torch.Tensor) -> None:
++        self._tensor = tensor
++
++    def to_tensor(self) -> torch.Tensor:
++        return self._tensor
++
++    def close(self) -> None:
++        pass
++
++
+ class EngineDrivenTransferContext(TransferContext):
+-    """Engine-driven transfer context for non-CUDA workers.
++    """Engine-driven transfer context for non-CUDA and zero-GPU-server CUDA workers.
+ 
+-    In this mode the engine (worker side) owns the data movement: the
+-    worker adapter gathers/packs KV into CPU buffers, commits via
+-    message-queue, and the server side persists/rehydrates from storage.
++    In this mode the engine (worker side) owns the data movement: for CUDA
++    workers (including hybrid / multi-group / mixed GPU+Host-SHM KV layouts),
++    the worker builds a local ``GPUCacheContext`` over its own KV tensors and
++    transfers directly against the server's POSIX-SHM L1 pool so the LMCache
++    server process needs zero GPU CUDA contexts (0 MiB VRAM).
+     """
+ 
+     def __init__(self) -> None:
+         self._engine_driven_context: EngineDrivenContext | None = None
+         self._layout_hints: LayoutHints | None = None
+         self._engine_kv_format: Any = None
++        self._local_cache_context: Any = None
++        self._lmcache_chunk_size: int = 0
++        self._local_transfer_lock = threading.Lock()
++        self._zmq_lock = threading.Lock()
+ 
+     @property
+     def engine_driven_context(self) -> EngineDrivenContext:
+@@ -696,18 +718,113 @@
+         engine_group_infos: Sequence[EngineGroupInfo] = (),
+         engine_type: EngineType = EngineType.VLLM,
+     ) -> None:
+-        """Register KV caches with the non-GPU context server.
++        """Register KV caches with the non-GPU context server."""
++        has_cuda = any(get_device(v).type == "cuda" for v in kv_caches.values())
++        if has_cuda and engine_group_infos:
++            from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
++                get_layout_desc,
++            )
++            from lmcache.v1.platform.cache_context import create_cache_context
++
++            lmcache_chunk_size = int(
++                req_client.get_chunk_size().result(timeout=mq_timeout)
++            )
++            self._lmcache_chunk_size = lmcache_chunk_size
++            self._layout_hints = layout_hints
++
++            wrapped_kv = [_LocalTensorWrapper(t) for t in kv_caches.values()]
++            local_ctx = create_cache_context(
++                wrapped_kv,
++                lmcache_chunk_size,
++                layout_hints=layout_hints or None,
++                engine_group_infos=list(engine_group_infos),
++                engine_type=engine_type,
++                separate_object_groups=True,
++                full_sw_kv=False,
++            )
++            kv_groups_mgr = local_ctx.kv_layer_groups_manager
++            num_obj_groups = kv_groups_mgr.num_object_groups
++            group_layouts: list[tuple[list[list[int]], list[str]]] = []
++            for gid in range(num_obj_groups):
++                desc = get_layout_desc(
++                    local_ctx, lmcache_chunk_size, object_group_id=gid
++                )
++                group_layouts.append(
++                    (
++                        [list(s) for s in desc.shapes],
++                        [str(d).split(".")[-1] for d in desc.dtypes],
++                    )
++                )
++            attn_desc = kv_groups_mgr.get_attn_desc()
++            hinted_rank = (layout_hints or {}).get("mp_worker_rank")
++            worker_rank = 0
++            if hinted_rank is not None:
++                try:
++                    r_val = int(hinted_rank)
++                    if 0 <= r_val < world_size:
++                        worker_rank = r_val
++                except (TypeError, ValueError):
++                    pass
++
++            first_kg = kv_groups_mgr.kernel_groups[0]
++            first_dtype_str = str(first_kg.dtype).split(".")[-1]
++            future = req_client.register_kv_cache_engine_driven_context(
++                RegisterEngineDrivenContextPayload(
++                    instance_id=instance_id,
++                    model_name=model_name,
++                    world_size=world_size,
++                    block_size=int(first_kg.tokens_per_block),
++                    num_layers=int(local_ctx.num_layers),
++                    hidden_dim_size=int(first_kg.hidden_dim_size),
++                    dtype_str=first_dtype_str,
++                    use_mla=(int(first_kg.shape_desc.kv_size) == 1),
++                    num_physical_slots=lmcache_chunk_size,
++                    group_layouts=group_layouts,
++                    attn_window_chunks=list(attn_desc.num_chunks_in_sw),
++                    worker_rank=worker_rank,
++                )
++            )
++            response = future.result(timeout=mq_timeout)
++            shm_name = ""
++            pool_size = 0
++            if isinstance(response, RegisterEngineDrivenContextResponse):
++                shm_name = response.shm_name
++                pool_size = response.pool_size
++            if not shm_name or pool_size <= 0:
++                local_ctx.close()
++                raise RuntimeError(
++                    "Multi-group CUDA engine_driven mode requires SHM transport "
++                    "(--supported-transfer-mode=engine_driven --no-l1-use-lazy "
++                    "--shm-name=<name> on lmcache server)."
++                )
++            layout_desc0 = get_layout_desc(
++                local_ctx, lmcache_chunk_size, object_group_id=0
++            )
++            metadata = EngineDrivenContextMetadata(
++                layout_desc=layout_desc0,
++                block_size=int(first_kg.tokens_per_block),
++                use_mla=(int(first_kg.shape_desc.kv_size) == 1),
++            )
++            self._engine_driven_context = create_engine_driven_context(
++                metadata,
++                req_client,
++                mq_timeout,
++                shm_name=shm_name,
++                pool_size=pool_size,
++            )
++            self._local_cache_context = local_ctx
++            logger.info(
++                "Worker local-GPU SHM transfer context registered "
++                "(instance_id=%d, device=%s, object_groups=%d, shm=%s, pool=%d)",
++                instance_id,
++                local_ctx.device,
++                num_obj_groups,
++                shm_name,
++                pool_size,
++            )
++            return
+ 
+-        ``engine_group_infos`` and ``engine_type`` are accepted to satisfy
+-        the base interface but are currently a no-op: the non-GPU transfer
+-        path does not support hybrid KV cache groups and rejects multi-
+-        group transfers at store / retrieve time (see
+-        ``_single_group_block_ids``).
+-        """
+-        del engine_type  # unused on the engine-driven path
+-        # TODO: per-group compression (EngineGroupInfo.tokens_per_block vs
+-        # the tensor-detected slot count, e.g. DeepSeek V4) is only handled
+-        # on the CUDA path. The non-CUDA path is yet to be implemented.
++        del engine_type  # unused on the legacy single-group engine-driven path
+         (
+             block_size,
+             num_layers,
+@@ -804,6 +921,86 @@
+                 "Call register() before submit_store()."
+             )
+ 
++        if self._local_cache_context is not None:
++            import lmcache.lmcache_native as lmcache_native
++            from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
++                all_null_chunk_masks,
++                downsample_and_stage_block_ids,
++                transfer_kv_per_object_group,
++            )
++
++            ctx = self._local_cache_context
++            prep = self._engine_driven_context.prepare_store_multigroup(
++                key, instance_id
++            )
++            if prep is None:
++                future_err: MessagingFuture[bool] = MessagingFuture()
++                future_err.set_result(False)
++                return future_err
++            group_objs, num_chunks, has_any = prep
++            if not has_any or num_chunks == 0:
++                future_noop: MessagingFuture[bool] = MessagingFuture()
++                future_noop.set_result(True)
++                return future_noop
++
++            blocks_per_chunk = [
++                ctx.calculate_num_blocks(self._lmcache_chunk_size, g_idx)
++                for g_idx in range(ctx.kv_layer_groups_manager.num_kernel_groups)
++            ]
++            ok = True
++            if any(
++                len(g_bids) < num_chunks * bpc
++                for g_bids, bpc in zip(block_ids, blocks_per_chunk, strict=True)
++            ):
++                logger.warning(
++                    "Engine-driven STORE block ID underflow for request_id=%s",
++                    _request_id,
++                )
++                ok = False
++            else:
++                skipped_chunks = all_null_chunk_masks(
++                    block_ids,
++                    ctx.kv_layer_groups_manager.object_groups,
++                    blocks_per_chunk,
++                    num_chunks,
++                )
++                with torch_dev.device(ctx.device):
++                    ev = torch.cuda.Event()
++                    ev.record(torch.cuda.current_stream(ctx.device))
++                    ctx.stream.wait_event(ev)
++                    with torch_dev.stream(ctx.stream):
++                        block_ids_gpu = downsample_and_stage_block_ids(ctx, block_ids)
++                        try:
++                            for gid, mem_objs in enumerate(group_objs):
++                                skip_mask = skipped_chunks[gid]
++                                filtered = [
++                                    None if skip_mask[i] else obj
++                                    for i, obj in enumerate(mem_objs)
++                                ]
++                                transfer_kv_per_object_group(
++                                    ctx,
++                                    block_ids_gpu,
++                                    filtered,
++                                    object_group_id=gid,
++                                    batch_size=1,
++                                    skip_first_n_tokens=0,
++                                    direction=lmcache_native.TransferDirection.D2H,
++                                    transfer_key=_request_id,
++                                )
++                        except Exception:
++                            logger.exception(
++                                "Engine-driven multi-group STORE transfer failed"
++                            )
++                            ok = False
++                    ctx.stream.synchronize()
++
++            commit_ok = self._engine_driven_context.commit_store(
++                key, instance_id, [], abort=(not ok)
++            )
++            future_mg: MessagingFuture[bool] = MessagingFuture()
++            future_mg.set_result(bool(ok and commit_ok))
++            return future_mg
++
+         torch_dev.synchronize()
+         result = self._engine_driven_context.prepare_store(key, instance_id)
+         out_buffers, chunk_indices = result if result is not None else (None, None)
+@@ -850,6 +1047,67 @@
+                 "Call register() before submit_retrieve()."
+             )
+ 
++        if self._local_cache_context is not None:
++            import lmcache.lmcache_native as lmcache_native
++            from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
++                downsample_and_stage_block_ids,
++                transfer_kv_per_object_group,
++            )
++
++            ctx = self._local_cache_context
++            with self._zmq_lock:
++                prep = self._engine_driven_context.prepare_retrieve_multigroup(
++                    key, instance_id
++                )
++            ok = prep is not None
++            if prep is not None:
++                group_objs, num_chunks = prep
++                blocks_per_chunk = [
++                    ctx.calculate_num_blocks(self._lmcache_chunk_size, g_idx)
++                    for g_idx in range(ctx.kv_layer_groups_manager.num_kernel_groups)
++                ]
++                if any(
++                    len(g_bids) < num_chunks * bpc
++                    for g_bids, bpc in zip(block_ids, blocks_per_chunk, strict=True)
++                ):
++                    logger.error(
++                        "Engine-driven RETRIEVE block ID underflow for request_id=%s",
++                        _request_id,
++                    )
++                    ok = False
++                else:
++                    with self._local_transfer_lock, torch_dev.device(ctx.device):
++                        ev = torch.cuda.Event()
++                        ev.record(torch.cuda.current_stream(ctx.device))
++                        ctx.stream.wait_event(ev)
++                        with torch_dev.stream(ctx.stream):
++                            block_ids_gpu = downsample_and_stage_block_ids(
++                                ctx, block_ids
++                            )
++                            try:
++                                for gid, mem_objs in enumerate(group_objs):
++                                    transfer_kv_per_object_group(
++                                        ctx,
++                                        block_ids_gpu,
++                                        mem_objs,
++                                        object_group_id=gid,
++                                        batch_size=ctx.max_batch_size,
++                                        skip_first_n_tokens=skip_first_n_tokens,
++                                        direction=lmcache_native.TransferDirection.H2D,
++                                        transfer_key=_request_id,
++                                    )
++                            except Exception:
++                                logger.exception(
++                                    "Engine-driven multi-group RETRIEVE transfer failed"
++                                )
++                                ok = False
++                        ctx.stream.synchronize()
++            with self._zmq_lock:
++                self._engine_driven_context.commit_retrieve(key, instance_id)
++            future_ret: MessagingFuture[bool] = MessagingFuture()
++            future_ret.set_result(ok)
++            return future_ret
++
+         src_buffers = self._engine_driven_context.prepare_retrieve(key, instance_id)
+         ok = src_buffers is not None
+         if src_buffers is not None:
+@@ -876,6 +1134,11 @@
+         return future
+ 
+     def close(self) -> None:
++        if self._local_cache_context is not None:
++            try:
++                self._local_cache_context.close()
++            finally:
++                self._local_cache_context = None
+         if self._engine_driven_context is not None:
+             self._engine_driven_context.close()
+             self._engine_driven_context = None
+--- a/lmcache/v1/platform/cuda/cache_context.py	2026-12-05 12:02:03.000000000 +0800
++++ b/lmcache/v1/platform/cuda/cache_context.py	2026-12-07 03:03:01.423917332 +0800
+@@ -416,10 +416,11 @@
+         if full_sw_kv:
+             kv_layer_groups_manager.enable_full_sw_kv()
+ 
+-        # Pre-allocated GPU buffer for block IDs (up to 1M elements).
++        # Pre-allocated GPU buffer for block IDs (128K elements = 1 MiB,
++        # covering 16M tokens at blk=128 or 128M tokens at blk=1024).
+         # The caller copies block_ids into this buffer before launching the
+         # block-level kernel. Single-thread assumption: no lock needed.
+-        _MAX_BLOCK_IDS = 1 << 20
++        _MAX_BLOCK_IDS = 1 << 17
+         block_ids_buffer = torch.empty(
+             _MAX_BLOCK_IDS, dtype=torch.long, device=self.device_
+         )

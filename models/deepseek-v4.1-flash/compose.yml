@@ -82,9 +82,9 @@ services:
       - --long-prefill-token-threshold=${VLLM_LONG_PREFILL_TOKEN_THRESHOLD:-1536}
       - --long-prefill-token-threshold-adaptive
       - --kv-cache-dtype=auto
-      - --kv-cache-memory=${VLLM_KV_CACHE_MEMORY:-2200000000}
+      - --kv-cache-memory=${VLLM_KV_CACHE_MEMORY:-2700000000}
       - --prefix-cache-retention-interval=${LMCACHE_CHUNK_SIZE:-1024}
-      - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5556}}'
+      - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5556,"lmcache.mp.mp_transfer_mode":"${LMCACHE_TRANSFER_MODE:-engine_driven}"}}'
       - '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":192}'
       - --enable-prefix-caching
       - --enable-prompt-tokens-details
@@ -113,17 +113,11 @@ services:
     network_mode: host
     ipc: host
     pid: host
-    devices:
-      - nvidia.com/gpu=${DSV41_GPU_0:-0}
-      - nvidia.com/gpu=${DSV41_GPU_1:-1}
-      - nvidia.com/gpu=${DSV41_GPU_2:-2}
-      - nvidia.com/gpu=${DSV41_GPU_3:-3}
+    # Zero GPU devices needed in engine_driven SHM transfer mode (0 MiB GPU VRAM).
     security_opt:
       - label=disable
       - apparmor=unconfined
     environment:
-      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
-      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
       PYTHONUNBUFFERED: "1"
     volumes:
       - ${LMCACHE_L2_PATH:-/root/app/lmcache/deepseek-v41-1017-nvfp4}:/lmcache-l2
@@ -135,6 +129,9 @@ services:
       - --http-port=18556
       - --chunk-size=${LMCACHE_CHUNK_SIZE:-1024}
       - --separate-object-groups
+      - --supported-transfer-mode=${LMCACHE_TRANSFER_MODE:-engine_driven}
+      - --shm-name=${LMCACHE_SHM_NAME:-lmcache_l1_pool_dsv41}
+      - --no-l1-use-lazy
       - --l1-size-gb=${LMCACHE_L1_SIZE_GB:-8}
       - --eviction-policy=LRU
       - --max-workers=8

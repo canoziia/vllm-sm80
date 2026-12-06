@@ -83,10 +83,10 @@ services:
       - --long-prefill-token-threshold=${VLLM_LONG_PREFILL_TOKEN_THRESHOLD:-2048}
       - --long-prefill-token-threshold-adaptive
       - --kv-cache-dtype=fp8_ds_mla
-      # 6 GiB GPU KV per rank with max_num_seqs=32.
-      - --kv-cache-memory=6442450944
+      # ~6.5 GiB GPU KV per rank with max_num_seqs=32 (+500 MB reclaimed from 0-GPU LMCache).
+      - --kv-cache-memory=${VLLM_KV_CACHE_MEMORY:-6942450944}
       - --prefix-cache-retention-interval=1024
-      - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5556}}'
+      - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5556,"lmcache.mp.mp_transfer_mode":"${LMCACHE_TRANSFER_MODE:-engine_driven}"}}'
       - --trust-remote-code
       - --disable-custom-all-reduce
       - --enable-prefix-caching
@@ -124,23 +124,12 @@ services:
     restart: "no"
     network_mode: host
     ipc: host
-    # host PIDs: CUDA interprocess-event pools live in the shared /dev/shm as
-    # cuda.shm.0.<pid>; containers with private PID namespaces reuse the same
-    # PIDs and overwrite each other's pools (LMCache then waits on the wrong event)
     pid: host
-    devices:
-      - nvidia.com/gpu=${DSV41_GPU_0:-0}
-      - nvidia.com/gpu=${DSV41_GPU_1:-1}
-      - nvidia.com/gpu=${DSV41_GPU_2:-2}
-      - nvidia.com/gpu=${DSV41_GPU_3:-3}
-      - nvidia.com/gpu=${DSV41_GPU_4:-4}
-      - nvidia.com/gpu=${DSV41_GPU_5:-5}
+    # Zero GPU devices needed in engine_driven SHM transfer mode (0 MiB GPU VRAM).
     security_opt:
       - label=disable
       - apparmor=unconfined
     environment:
-      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
-      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
       PYTHONUNBUFFERED: "1"
     volumes:
       - ${LMCACHE_L2_PATH:-/srv/lmcache/deepseek-v41}:/lmcache-l2
@@ -152,6 +141,9 @@ services:
       - --http-port=18556
       - --chunk-size=${LMCACHE_CHUNK_SIZE:-1024}
       - --separate-object-groups
+      - --supported-transfer-mode=${LMCACHE_TRANSFER_MODE:-engine_driven}
+      - --shm-name=${LMCACHE_SHM_NAME:-lmcache_l1_pool_dsv41}
+      - --no-l1-use-lazy
       - --l1-size-gb=${LMCACHE_L1_SIZE_GB:-64}
       - --eviction-policy=LRU
       - --max-workers=8

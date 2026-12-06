@@ -3071,6 +3071,331 @@ void ep_dequant_int8_blk32_meta(torch::Tensor packed, torch::Tensor out_hs,
       packed_stride, topk);
 }
 
+// ============================================================================
+// DeepSeek-V4.1 Host KV Offload: Fused 2-Launch 16-Byte uint4 Adaptive P2P
+// ============================================================================
+// Replaces the 4-launch uint32 Triton P2P gather pipeline with 2 vectorized
+// 16B (uint4) CUDA kernels (18 x uint4 = 288 B NVFP4 record per warp):
+//   Phase 1 (pull_push): warp-prefix-sum over swap_c in smem -> if total <
+//     p2p_threshold, direct ld.global.cg.v4.u32 UVA gather (zero P2P); else
+//     1/world UVA pull + 1-hop uint4 P2P push + CTA arrival barrier + sys
+//     release flag.
+//   Phase 2 (recv): early-exit when total < p2p_threshold; else sys acquire
+//     wait on peer flags + uint4 scatter into hot_slab.
+// 100% FULL CUDA-Graph safe (monotonic step_seq, 3-generation staging ring,
+// bit-exact with zero sentinel collision).
+namespace {
+
+constexpr int kHostKvRowBytes = 288;
+constexpr int kHostKvRowU4 = kHostKvRowBytes / 16;  // 18 x uint4 = 288 B
+constexpr int kHostKvMaxT = 512;
+constexpr int kHostKvNumGens = 3;
+
+__device__ __forceinline__ uint4 host_kv_ldcg_u4(const uint4* ptr) {
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ void host_kv_st_release_sys_u32(uint32_t* ptr,
+                                                           uint32_t val) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;"
+               :
+               : "l"(ptr), "r"(val)
+               : "memory");
+}
+
+__device__ __forceinline__ uint32_t
+host_kv_ld_acquire_sys_u32(const uint32_t* ptr) {
+  uint32_t val;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+               : "=r"(val)
+               : "l"(ptr)
+               : "memory");
+  return val;
+}
+
+__device__ __forceinline__ int32_t host_kv_build_prefix_smem(
+    const int32_t* __restrict__ swap_c, int32_t T, int32_t topk,
+    int32_t* s_prefix) {
+  if (threadIdx.x < 32) {
+    int lane = threadIdx.x;
+    int32_t running = 0;
+    for (int base = 0; base < T; base += 32) {
+      int idx = base + lane;
+      int32_t c = 0;
+      if (idx < T) {
+        c = swap_c[idx];
+        if (c < 0) c = 0;
+        if (c > topk) c = topk;
+      }
+      int32_t x = c;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        int32_t n = __shfl_up_sync(0xffffffff, x, off);
+        if (lane >= off) x += n;
+      }
+      if (idx < T) {
+        s_prefix[idx] = running + (x - c);
+      }
+      running += __shfl_sync(0xffffffff, x, 31);
+    }
+    if (lane == 0) {
+      s_prefix[T] = running;
+    }
+  }
+  __syncthreads();
+  return s_prefix[T];
+}
+
+__device__ __forceinline__ int32_t
+host_kv_find_row_for_idx(const int32_t* s_prefix, int32_t T, int32_t idx) {
+  int lo = 0, hi = T - 1;
+  while (lo < hi) {
+    int mid = (lo + hi + 1) >> 1;
+    if (s_prefix[mid] <= idx) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+__global__ void hisparse_gather_p2p_pull_push_u4_kernel(
+    const uint4* __restrict__ host_u4, uint4* __restrict__ hot_u4,
+    const int32_t* __restrict__ swap_h, const int32_t* __restrict__ swap_d,
+    const int32_t* __restrict__ swap_c, int32_t* __restrict__ total_out,
+    int32_t* __restrict__ cta_counter,
+    const int64_t* __restrict__ peer_staging_ptrs,
+    const int64_t* __restrict__ peer_flag_ptrs,
+    int32_t* __restrict__ step_seq_ptr, int32_t T, int32_t topk,
+    int32_t hot_block_size, int64_t hot_block_stride_u4, int32_t p2p_threshold,
+    int32_t max_rows_per_gen, int32_t rank, int32_t world) {
+  __shared__ int32_t s_prefix[kHostKvMaxT + 1];
+  int32_t total = host_kv_build_prefix_smem(swap_c, T, topk, s_prefix);
+
+  if (total <= 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      total_out[0] = 0;
+    }
+    return;
+  }
+
+  const int num_warps = blockDim.x >> 5;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int global_warp = blockIdx.x * num_warps + warp_id;
+  const int total_warps = gridDim.x * num_warps;
+
+  // Fast path: small miss or single GPU -> direct uint4 UVA gather, zero P2P
+  if (world <= 1 || total < p2p_threshold || total > max_rows_per_gen) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      total_out[0] = total;
+    }
+    for (int32_t idx = global_warp; idx < total; idx += total_warps) {
+      int32_t g_row = -1;
+      int32_t d_slot = -1;
+      if (lane == 0) {
+        int32_t r = host_kv_find_row_for_idx(s_prefix, T, idx);
+        int32_t c = idx - s_prefix[r];
+        int64_t pos = static_cast<int64_t>(r) * topk + c;
+        g_row = swap_h[pos];
+        d_slot = swap_d[pos];
+      }
+      g_row = __shfl_sync(0xffffffff, g_row, 0);
+      d_slot = __shfl_sync(0xffffffff, d_slot, 0);
+      if (d_slot >= 0 && g_row >= 0 && lane < kHostKvRowU4) {
+        uint4 v = host_kv_ldcg_u4(
+            host_u4 + static_cast<int64_t>(g_row) * kHostKvRowU4 + lane);
+        int64_t blk = d_slot / hot_block_size;
+        int64_t rem = d_slot % hot_block_size;
+        hot_u4[blk * hot_block_stride_u4 + rem * kHostKvRowU4 + lane] = v;
+      }
+    }
+    return;
+  }
+
+  // Large miss path: symmetric 1/world uint4 UVA pull + 1-hop uint4 P2P push
+  uint32_t seq = static_cast<uint32_t>(step_seq_ptr[0]) + 1u;
+  int64_t gen = static_cast<int64_t>(seq % kHostKvNumGens);
+  int64_t gen_off_u4 =
+      gen * static_cast<int64_t>(max_rows_per_gen) * kHostKvRowU4;
+
+  uint4* peer_buf[8];
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    peer_buf[p] = (p < world && p != rank)
+                      ? reinterpret_cast<uint4*>(peer_staging_ptrs[p]) +
+                            gen_off_u4
+                      : nullptr;
+  }
+
+  int32_t chunk = (total + world - 1) / world;
+  int32_t lo = rank * chunk;
+  int32_t hi = lo + chunk;
+  if (hi > total) hi = total;
+
+  for (int32_t idx = lo + global_warp; idx < hi; idx += total_warps) {
+    int32_t g_row = -1;
+    int32_t d_slot = -1;
+    if (lane == 0) {
+      int32_t r = host_kv_find_row_for_idx(s_prefix, T, idx);
+      int32_t c = idx - s_prefix[r];
+      int64_t pos = static_cast<int64_t>(r) * topk + c;
+      g_row = swap_h[pos];
+      d_slot = swap_d[pos];
+    }
+    g_row = __shfl_sync(0xffffffff, g_row, 0);
+    d_slot = __shfl_sync(0xffffffff, d_slot, 0);
+    if (d_slot >= 0 && g_row >= 0 && lane < kHostKvRowU4) {
+      uint4 v = host_kv_ldcg_u4(
+          host_u4 + static_cast<int64_t>(g_row) * kHostKvRowU4 + lane);
+      int64_t blk = d_slot / hot_block_size;
+      int64_t rem = d_slot % hot_block_size;
+      hot_u4[blk * hot_block_stride_u4 + rem * kHostKvRowU4 + lane] = v;
+      int64_t stg_off = static_cast<int64_t>(idx) * kHostKvRowU4 + lane;
+      for (int p = 0; p < world; ++p) {
+        if (peer_buf[p] != nullptr) {
+          peer_buf[p][stg_off] = v;
+        }
+      }
+    }
+  }
+
+  // Ensure every CTA P2P write is globally visible before signaling peers.
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    int finished = atomicAdd(cta_counter, 1) + 1;
+    if (finished == static_cast<int>(gridDim.x)) {
+      *cta_counter = 0;
+      total_out[0] = total;
+      step_seq_ptr[0] = static_cast<int32_t>(seq);
+      __threadfence_system();
+      for (int p = 0; p < world; ++p) {
+        if (p != rank) {
+          auto* fptr = reinterpret_cast<uint32_t*>(peer_flag_ptrs[p]) + rank;
+          host_kv_st_release_sys_u32(fptr, seq);
+        }
+      }
+    }
+  }
+}
+
+__global__ void hisparse_gather_p2p_recv_u4_kernel(
+    const uint4* __restrict__ local_staging_u4, uint4* __restrict__ hot_u4,
+    const int32_t* __restrict__ swap_d, const int32_t* __restrict__ swap_c,
+    const int32_t* __restrict__ total_out,
+    const int64_t* __restrict__ peer_flag_ptrs,
+    const int32_t* __restrict__ step_seq_ptr, int32_t T, int32_t topk,
+    int32_t hot_block_size, int64_t hot_block_stride_u4, int32_t p2p_threshold,
+    int32_t max_rows_per_gen, int32_t rank, int32_t world) {
+  int32_t total = total_out[0];
+  if (world <= 1 || total < p2p_threshold || total > max_rows_per_gen) {
+    return;
+  }
+
+  uint32_t seq = static_cast<uint32_t>(step_seq_ptr[0]);
+  if (threadIdx.x == 0) {
+    const auto* my_flags =
+        reinterpret_cast<const uint32_t*>(peer_flag_ptrs[rank]);
+    for (int p = 0; p < world; ++p) {
+      if (p != rank) {
+        while (host_kv_ld_acquire_sys_u32(my_flags + p) < seq) {
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  __shared__ int32_t s_prefix[kHostKvMaxT + 1];
+  host_kv_build_prefix_smem(swap_c, T, topk, s_prefix);
+
+  int64_t gen = static_cast<int64_t>(seq % kHostKvNumGens);
+  const uint4* stg_u4 =
+      local_staging_u4 +
+      gen * static_cast<int64_t>(max_rows_per_gen) * kHostKvRowU4;
+
+  const int num_warps = blockDim.x >> 5;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int global_warp = blockIdx.x * num_warps + warp_id;
+  const int total_warps = gridDim.x * num_warps;
+
+  int32_t chunk = (total + world - 1) / world;
+  int32_t my_lo = rank * chunk;
+  int32_t my_hi = my_lo + chunk;
+  if (my_hi > total) my_hi = total;
+
+  int32_t peer_total = total - (my_hi - my_lo);
+  for (int32_t k = global_warp; k < peer_total; k += total_warps) {
+    int32_t idx = (k < my_lo) ? k : (k + (my_hi - my_lo));
+    int32_t d_slot = -1;
+    if (lane == 0) {
+      int32_t r = host_kv_find_row_for_idx(s_prefix, T, idx);
+      int32_t c = idx - s_prefix[r];
+      d_slot = swap_d[static_cast<int64_t>(r) * topk + c];
+    }
+    d_slot = __shfl_sync(0xffffffff, d_slot, 0);
+    if (d_slot >= 0 && lane < kHostKvRowU4) {
+      uint4 v = stg_u4[static_cast<int64_t>(idx) * kHostKvRowU4 + lane];
+      int64_t blk = d_slot / hot_block_size;
+      int64_t rem = d_slot % hot_block_size;
+      hot_u4[blk * hot_block_stride_u4 + rem * kHostKvRowU4 + lane] = v;
+    }
+  }
+}
+
+}  // namespace
+
+void hisparse_gather_adaptive_p2p_u4(
+    int64_t host_ptr, torch::Tensor hot_slab, torch::Tensor swap_h,
+    torch::Tensor swap_d, torch::Tensor swap_c, torch::Tensor total_out,
+    torch::Tensor cta_counter, torch::Tensor local_staging,
+    torch::Tensor peer_staging_ptrs, torch::Tensor peer_flag_ptrs,
+    torch::Tensor step_seq, int64_t hot_block_size, int64_t p2p_threshold,
+    int64_t max_rows_per_gen, int64_t rank, int64_t world,
+    int64_t stream_int) {
+  const int32_t T = static_cast<int32_t>(swap_h.size(0));
+  const int32_t topk = static_cast<int32_t>(swap_h.size(1));
+  if (T <= 0) return;
+  TORCH_CHECK(T <= kHostKvMaxT, "hisparse_gather_adaptive_p2p_u4: T exceeds ",
+              kHostKvMaxT);
+  TORCH_CHECK(world >= 1 && world <= 8,
+              "hisparse_gather_adaptive_p2p_u4: world must be in [1, 8]");
+  TORCH_CHECK(hot_slab.stride(0) % 16 == 0,
+              "hisparse_gather_adaptive_p2p_u4: hot_slab stride(0) must be 16B aligned");
+  const int64_t hot_block_stride_u4 = hot_slab.stride(0) / 16;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_int);
+  const int num_ctas = std::min<int>(64, std::max<int>(8, T * 2));
+  constexpr int kThreads = 128;
+
+  hisparse_gather_p2p_pull_push_u4_kernel<<<num_ctas, kThreads, 0, st>>>(
+      reinterpret_cast<const uint4*>(host_ptr),
+      reinterpret_cast<uint4*>(hot_slab.data_ptr()), swap_h.data_ptr<int32_t>(),
+      swap_d.data_ptr<int32_t>(), swap_c.data_ptr<int32_t>(),
+      total_out.data_ptr<int32_t>(), cta_counter.data_ptr<int32_t>(),
+      peer_staging_ptrs.data_ptr<int64_t>(), peer_flag_ptrs.data_ptr<int64_t>(),
+      step_seq.data_ptr<int32_t>(), T, topk,
+      static_cast<int32_t>(hot_block_size), hot_block_stride_u4,
+      static_cast<int32_t>(p2p_threshold),
+      static_cast<int32_t>(max_rows_per_gen), static_cast<int32_t>(rank),
+      static_cast<int32_t>(world));
+
+  hisparse_gather_p2p_recv_u4_kernel<<<num_ctas, kThreads, 0, st>>>(
+      reinterpret_cast<const uint4*>(local_staging.data_ptr()),
+      reinterpret_cast<uint4*>(hot_slab.data_ptr()), swap_d.data_ptr<int32_t>(),
+      swap_c.data_ptr<int32_t>(), total_out.data_ptr<int32_t>(),
+      peer_flag_ptrs.data_ptr<int64_t>(), step_seq.data_ptr<int32_t>(), T, topk,
+      static_cast<int32_t>(hot_block_size), hot_block_stride_u4,
+      static_cast<int32_t>(p2p_threshold),
+      static_cast<int32_t>(max_rows_per_gen), static_cast<int32_t>(rank),
+      static_cast<int32_t>(world));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("hw_memops_ready", &hw_memops_ready);
   m.def("ring_num_slots", &ring_num_slots);
@@ -3113,4 +3438,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Vectorized CUDA Block-32 INT8 + Meta quantizer");
   m.def("ep_dequant_int8_blk32_meta", &ep_dequant_int8_blk32_meta,
         "Vectorized CUDA Block-32 INT8 + Meta dequantizer");
+  m.def("hisparse_gather_adaptive_p2p_u4", &hisparse_gather_adaptive_p2p_u4,
+        "Fused 2-launch 16B uint4 adaptive UVA/P2P gather for Host KV Offload");
 }
