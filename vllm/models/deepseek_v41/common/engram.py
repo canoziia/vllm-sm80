@@ -1986,11 +1986,25 @@ class ParallelEngramEmbedding(nn.Module):
         TP2 Prefill) map ``PROT_READ`` without CUDA registration and read via
         C++ ``engram_cpu_gather_*_multi`` -> pinned staging -> async H2D DMA.
         """
+        if self.part_num_embeddings == 0:
+            self._shm_preloaded = True
+            self._shm_cpu_only = False
+            return (
+                torch.empty((0, self.row_bytes), dtype=weight_dtype, device="cpu"),
+                torch.empty((0, scale_dim), dtype=torch.uint8, device="cpu"),
+            )
         if os.environ.get("VLLM_DSV41_ENGRAM_STORAGE", "") == "ssd":
+            if self.packed_fp4:
+                raise NotImplementedError(
+                    "Engram SSD direct-I/O does not support packed_fp4 tables yet"
+                )
             from .engram_ssd import EngramSSD
 
             max_tokens = (
                 get_current_vllm_config().scheduler_config.max_num_batched_tokens
+            )
+            cache_gib = float(
+                os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")
             )
             self._ssd = EngramSSD(
                 manifest_path=str(Path(shm_dir) / "manifest.json"),
@@ -2000,27 +2014,20 @@ class ParallelEngramEmbedding(nn.Module):
                 dim=self.dim,
                 block_size=self.block_size,
                 max_rows=max_tokens * self.part_n_hash_cols * self.dp_size,
-                cache_gib=float(
-                    os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")
-                ),
+                cache_gib=cache_gib,
             )
+            self._shm_preloaded = True
+            self._shm_cpu_only = False
             logger.info(
-                "Engram SSD enabled for layer %s (vocab %d..%d, cache %.1f GiB)",
+                "Engram SSD enabled for layer %s (vocab %d..%d, cpu row cache %.1f GiB)",
                 self.layer_id,
                 self.vocab_start_idx,
                 self.vocab_end_idx,
-                float(os.environ.get("VLLM_DSV41_ENGRAM_SSD_CACHE_GIB", "8")),
+                cache_gib,
             )
             return (
                 torch.empty(0, self.row_bytes, dtype=weight_dtype),
                 torch.empty(0, scale_dim, dtype=torch.uint8),
-            )
-        if self.part_num_embeddings == 0:
-            self._shm_preloaded = True
-            self._shm_cpu_only = False
-            return (
-                torch.empty((0, self.row_bytes), dtype=weight_dtype, device="cpu"),
-                torch.empty((0, scale_dim), dtype=torch.uint8, device="cpu"),
             )
         root = Path(shm_dir)
         manifest_path = root / "manifest.json"

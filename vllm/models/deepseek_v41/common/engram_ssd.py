@@ -125,6 +125,10 @@ class EngramSSD:
         lmeta = manifest["layers"][str(layer_id)]
         if int(lmeta["dim"]) != dim or int(lmeta["block_size"]) != block_size:
             raise ValueError("Engram SSD manifest geometry mismatch")
+        if bool(lmeta.get("packed_fp4", False)):
+            raise NotImplementedError(
+                "Engram SSD direct-I/O does not support packed_fp4 manifests"
+            )
         shard = None
         for s in lmeta["shards"]:
             if int(s["vocab_start"]) == vocab_start and int(s["vocab_end"]) == vocab_end:
@@ -166,7 +170,6 @@ class EngramSSD:
         if not self.handle:
             raise RuntimeError(_library().dsv41_engram_ssd_error(None).decode())
         self._tasks: dict[int, ctypes.c_void_p] = {}
-        self._grid = {rows: (triton.cdiv(rows, 16),) for rows in range(1, max_rows + 1)}
 
     def lookup(self, indices: torch.Tensor, output: torch.Tensor) -> None:
         rows = indices.numel()
@@ -174,6 +177,11 @@ class EngramSSD:
             return
         if rows > self.max_rows or indices.dtype != torch.int32:
             raise ValueError("Engram SSD row ids exceed workspace or are not int32")
+        if output.dtype != torch.bfloat16 or not output.is_contiguous():
+            raise ValueError(
+                f"Engram SSD expects contiguous bfloat16 output, got "
+                f"dtype={output.dtype} contiguous={output.is_contiguous()}"
+            )
         lib = _library()
         task = self._tasks.get(rows)
         if task is None:
@@ -190,7 +198,7 @@ class EngramSSD:
                 raise RuntimeError(f"Cannot enqueue Engram SSD read: CUDA {rc}")
             self.device_raw[:rows].copy_(self.raw[:rows], non_blocking=True)
             self.device_status.copy_(self.status, non_blocking=True)
-            _unpack_rows[self._grid[rows]](
+            _unpack_rows[(triton.cdiv(rows, 16),)](
                 self.device_raw,
                 self.device_status,
                 output,
