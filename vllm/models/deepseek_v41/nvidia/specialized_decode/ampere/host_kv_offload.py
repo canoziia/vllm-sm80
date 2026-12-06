@@ -70,6 +70,34 @@ def host_kv_offload_enabled() -> bool:
     return os.environ.get("VLLM_DSV41_HOST_KV_OFFLOAD", "0") == "1"
 
 
+_P2P_U4_FN = None
+_P2P_U4_TRIED = False
+
+
+def _get_p2p_u4_fn():
+    global _P2P_U4_FN, _P2P_U4_TRIED
+    if _P2P_U4_TRIED:
+        return _P2P_U4_FN
+    _P2P_U4_TRIED = True
+    if os.environ.get("VLLM_DSV41_DECODE_P2P_CPP", "1") == "0":
+        return None
+    try:
+        from vllm import _dsv41_pcie_dma_C  # type: ignore[attr-defined]
+
+        fn = getattr(_dsv41_pcie_dma_C, "hisparse_gather_adaptive_p2p_u4", None)
+        _P2P_U4_FN = fn
+    except Exception:
+        try:
+            import _dsv41_pcie_dma_C  # type: ignore[import-not-found]
+
+            _P2P_U4_FN = getattr(
+                _dsv41_pcie_dma_C, "hisparse_gather_adaptive_p2p_u4", None
+            )
+        except Exception:
+            _P2P_U4_FN = None
+    return _P2P_U4_FN
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     return int(raw) if raw is not None and raw.strip() != "" else default
@@ -866,11 +894,13 @@ class BitExactSymmP2PChannel:
 
         self.local_arrival = torch.zeros(1, dtype=torch.int32, device=device)
         self.step_seq = torch.zeros(1, dtype=torch.int32, device=device)
+        self.cta_counter = torch.zeros(1, dtype=torch.int32, device=device)
 
     def reset_capture_state(self) -> None:
         self.flags.zero_()
         self.local_arrival.zero_()
         self.step_seq.zero_()
+        self.cta_counter.zero_()
 
 
 class SourceLayerOffloadState:
@@ -1090,7 +1120,7 @@ class DSV41HostKVOffloadManager:
         self.p2p_threshold = (
             p2p_threshold
             if p2p_threshold is not None
-            else _env_int("VLLM_DSV41_H2D_P2P_THRESHOLD", 2048)
+            else _env_int("VLLM_DSV41_H2D_P2P_THRESHOLD", 768)
         )
 
         # 1) 1x Shared Pinned Host RAM pool across TP ranks
@@ -1650,78 +1680,108 @@ class DSV41HostKVOffloadManager:
         )
 
         # 2. Adaptive H2D gather:
-        #    - Default / small T <= 48 (c <= 8): compiled 16B uint4
-        #      `hisparse_gather_compact` directly (~13-65 us, zero extra launches).
-        #    - Opt-in decode P2P (`VLLM_DSV41_DECODE_P2P=1`) & T > 48:
-        #      GPU-dynamic compact + threshold switch to 1/4 H2D + bit-exact P2P.
-        if self.p2p_channel is None or self.tp_size <= 1 or T <= 48:
+        #    - When P2P disabled, TP=1, or max possible misses (T * topk) < p2p_threshold
+        #      (e.g. c=1 K=0): compiled 16B uint4 `hisparse_gather_compact` directly
+        #      (0.0 us overhead).
+        #    - When P2P enabled & T * topk >= p2p_threshold: fused 2-launch C++ 16B
+        #      uint4 `hisparse_gather_adaptive_p2p_u4` (direct uint4 UVA below
+        #      p2p_threshold, 1/world UVA + 1-hop uint4 P2P above; 1.23x-2.67x
+        #      faster than UVA on 4x PIX PCIe 4.0 x16).
+        if (
+            self.p2p_channel is None
+            or self.tp_size <= 1
+            or T * topk < self.p2p_threshold
+        ):
             torch.ops._C_cache_ops.hisparse_gather_compact(
                 st.host_cache, st.gpu_slab, swap_h, swap_d, swap_c
             )
         else:
             ch = self.p2p_channel
-            _compact_swap_plan_kernel[(1,)](
-                swap_h,
-                swap_d,
-                swap_c,
-                st.flat_h,
-                st.flat_d,
-                st.total_misses,
-                T,
-                topk,
-                st.flat_h.numel(),
-                BLOCK_T=256,
-                num_warps=4,
-            )
-            row_u32 = NVFP4_RECORD_BYTES // 4
-            hot_stride_u32 = st.gpu_slab.stride(0) // 4
-            hot_u32 = st.gpu_slab.view(torch.uint32)
-            num_ctas = min(64, max(8, T * 2))
-            _p2p_push_shard_dynamic_kernel[(num_ctas,)](
-                st.host_cache.data_ptr(),
-                st.flat_h,
-                st.flat_d,
-                st.total_misses,
-                hot_u32,
-                ch.peer_staging_ptrs,
-                ch.step_seq,
-                blk_sz,
-                hot_stride_u32,
-                self.p2p_threshold,
-                ch.max_rows_per_gen,
-                self.tp_rank,
-                self.tp_size,
-                ROW_U32=row_u32,
-                BLOCK_U32=128,
-                NUM_GENS=P2P_RING_GENERATIONS,
-                num_warps=4,
-            )
-            _p2p_flag_sync_dynamic_kernel[(1,)](
-                st.total_misses,
-                ch.peer_flag_ptrs,
-                ch.step_seq,
-                self.p2p_threshold,
-                self.tp_rank,
-                self.tp_size,
-                num_warps=1,
-            )
-            _p2p_scatter_received_dynamic_kernel[(num_ctas,)](
-                ch.staging,
-                st.flat_d,
-                st.total_misses,
-                ch.step_seq,
-                hot_u32,
-                blk_sz,
-                hot_stride_u32,
-                self.p2p_threshold,
-                ch.max_rows_per_gen,
-                self.tp_rank,
-                self.tp_size,
-                ROW_U32=row_u32,
-                BLOCK_U32=128,
-                NUM_GENS=P2P_RING_GENERATIONS,
-                num_warps=4,
-            )
+            p2p_u4_fn = _get_p2p_u4_fn()
+            if p2p_u4_fn is not None and T <= 512 and self.tp_size <= 8:
+                stream_int = torch.cuda.current_stream(self.device).cuda_stream
+                p2p_u4_fn(
+                    st.host_cache.data_ptr(),
+                    st.gpu_slab,
+                    swap_h,
+                    swap_d,
+                    swap_c,
+                    st.total_misses,
+                    ch.cta_counter,
+                    ch.staging,
+                    ch.peer_staging_ptrs,
+                    ch.peer_flag_ptrs,
+                    ch.step_seq,
+                    blk_sz,
+                    self.p2p_threshold,
+                    ch.max_rows_per_gen,
+                    self.tp_rank,
+                    self.tp_size,
+                    stream_int,
+                )
+            else:
+                _compact_swap_plan_kernel[(1,)](
+                    swap_h,
+                    swap_d,
+                    swap_c,
+                    st.flat_h,
+                    st.flat_d,
+                    st.total_misses,
+                    T,
+                    topk,
+                    st.flat_h.numel(),
+                    BLOCK_T=256,
+                    num_warps=4,
+                )
+                row_u32 = NVFP4_RECORD_BYTES // 4
+                hot_stride_u32 = st.gpu_slab.stride(0) // 4
+                hot_u32 = st.gpu_slab.view(torch.uint32)
+                num_ctas = min(64, max(8, T * 2))
+                _p2p_push_shard_dynamic_kernel[(num_ctas,)](
+                    st.host_cache.data_ptr(),
+                    st.flat_h,
+                    st.flat_d,
+                    st.total_misses,
+                    hot_u32,
+                    ch.peer_staging_ptrs,
+                    ch.step_seq,
+                    blk_sz,
+                    hot_stride_u32,
+                    self.p2p_threshold,
+                    ch.max_rows_per_gen,
+                    self.tp_rank,
+                    self.tp_size,
+                    ROW_U32=row_u32,
+                    BLOCK_U32=128,
+                    NUM_GENS=P2P_RING_GENERATIONS,
+                    num_warps=4,
+                )
+                _p2p_flag_sync_dynamic_kernel[(1,)](
+                    st.total_misses,
+                    ch.peer_flag_ptrs,
+                    ch.step_seq,
+                    self.p2p_threshold,
+                    self.tp_rank,
+                    self.tp_size,
+                    num_warps=1,
+                )
+                _p2p_scatter_received_dynamic_kernel[(num_ctas,)](
+                    ch.staging,
+                    st.flat_d,
+                    st.total_misses,
+                    ch.step_seq,
+                    hot_u32,
+                    blk_sz,
+                    hot_stride_u32,
+                    self.p2p_threshold,
+                    ch.max_rows_per_gen,
+                    self.tp_rank,
+                    self.tp_size,
+                    ROW_U32=row_u32,
+                    BLOCK_U32=128,
+                    NUM_GENS=P2P_RING_GENERATIONS,
+                    num_warps=4,
+                )
 
         return st.gpu_slab, hot_indices, valid_counts
 
