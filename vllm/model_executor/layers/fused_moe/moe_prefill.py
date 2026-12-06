@@ -15,7 +15,13 @@ from . import moe_split_align as split
 _TABLES = {}
 
 _MIN_M = {384: 512, 128: 1024, 96: 1024, 68: 4096, 66: 4096, 64: 4096, 32: 2048}
+_MAX_M = 12288
 _SUPPORTED_TOPK = (3, 6)
+# cover_table(R) is a pure prefix table: row r depends only on r, never on R.
+# Keep a single table per device instead of caching per (device, ids.numel())
+# (which leaked ~0.05-0.75 MiB per distinct batch size M in [512..8192] up to
+# ~3 GiB/GPU on long-running prefill engines).
+_DEFAULT_TABLE_T = _MAX_M * max(_SUPPORTED_TOPK)
 
 
 def eligible(
@@ -62,7 +68,7 @@ def eligible(
     ):
         min_m = max(min_m, 577)
     return (
-        min_m <= x.shape[0] <= 12288
+        min_m <= x.shape[0] <= _MAX_M
         and x.shape[1] == 5120
         and tuple(w1.shape) == (E, 320, 4 * ni)
         and tuple(w2.shape) == (E, ni // 16, 10240)
@@ -108,17 +114,15 @@ def eligible(
 
 
 def lists(ids, E=384, expert_map=None):
-    key = (ids.device, ids.numel())
-    entry = _TABLES.get(key)
-    if entry is None:
+    T = ids.numel()
+    dev = ids.device
+    table = _TABLES.get(dev)
+    if table is None or table.shape[0] <= T:
         if torch.cuda.is_current_stream_capturing():
             return None
-        table = split.cover_table(ids.numel()).to(ids.device)
-        torch.cuda.current_stream(ids.device).synchronize()
-        _TABLES[key] = table
-    else:
-        table = entry
-    T = ids.numel()
+        table = split.cover_table(max(T, _DEFAULT_TABLE_T)).to(dev)
+        torch.cuda.current_stream(dev).synchronize()
+        _TABLES[dev] = table
 
     def empty(n):
         return torch.empty(n, device=ids.device, dtype=torch.int32)
