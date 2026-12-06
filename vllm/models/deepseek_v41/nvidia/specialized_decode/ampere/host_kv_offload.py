@@ -1616,20 +1616,48 @@ class DSV41HostKVOffloadManager:
             max_union_use = min(hot_size_use, self.max_decode_query_len * topk)
             resident_bt = st.resident_bt_hi if use_resident_tail else None
         else:
-            # Safety fallback for an eager high-concurrency batch whose per-req
-            # speculative width exceeds Tier-B hot_size // topk (never traps!).
+            # Safety fallback for an eager high-concurrency batch where ANY
+            # single request's speculative width exceeds Tier-B hot_size // topk
+            # (never traps in hisparse_resolve_residency!).
+            # By pigeonhole, if T - num_reqs + 1 <= max_q_tier_b (always true
+            # for uniform K=0 decode where T == num_reqs), no request can exceed
+            # max_q_tier_b -> zero GPU-CPU sync on the steady-state fast path.
             max_q_tier_b = max(1, st.hot_size // topk)
-            if (
-                not is_capturing
-                and num_reqs is not None
-                and num_reqs > 0
-                and T > num_reqs * max_q_tier_b
-            ):
+            tier_b_overflow = False
+            if not is_capturing:
+                n_check = (
+                    num_valid_rows
+                    if isinstance(num_valid_rows, int) and 0 <= num_valid_rows < T
+                    else T
+                )
+                if num_reqs is not None and num_reqs > 0:
+                    if n_check > num_reqs * max_q_tier_b:
+                        tier_b_overflow = True
+                    elif n_check - num_reqs + 1 > max_q_tier_b:
+                        rids_chk = req_ids[:n_check]
+                        valid_rids = rids_chk[rids_chk >= 0]
+                        if valid_rids.numel() > 0:
+                            max_q_actual = int(
+                                torch.bincount(valid_rids.to(torch.int64)).max().item()
+                            )
+                            tier_b_overflow = max_q_actual > max_q_tier_b
+                elif n_check > max_q_tier_b:
+                    rids_chk = req_ids[:n_check]
+                    valid_rids = rids_chk[rids_chk >= 0]
+                    if valid_rids.numel() > 0:
+                        max_q_actual = int(
+                            torch.bincount(valid_rids.to(torch.int64)).max().item()
+                        )
+                        tier_b_overflow = max_q_actual > max_q_tier_b
+            if tier_b_overflow:
                 from vllm.models.deepseek_v41.common.ops import (
                     compute_global_topk_indices_and_lens,
                 )
 
-                valid_mask_t = torch.ones((T,), dtype=torch.bool, device=self.device)
+                valid_mask_t = req_ids >= 0
+                if isinstance(num_valid_rows, int) and 0 <= num_valid_rows < T:
+                    valid_mask_t = valid_mask_t.clone()
+                    valid_mask_t[num_valid_rows:] = False
                 g_idx, g_lens = compute_global_topk_indices_and_lens(
                     local_topk, req_ids, source_bt, blk_sz, valid_mask_t
                 )
@@ -1642,12 +1670,7 @@ class DSV41HostKVOffloadManager:
             lru_use = st.lru
             state_idx_use = self.request_state_indices
             hot_size_use = st.hot_size
-            q_bound = (
-                min(self.max_decode_query_len, (T + num_reqs - 1) // num_reqs)
-                if num_reqs is not None and num_reqs > 0
-                else self.max_decode_query_len
-            )
-            max_union_use = min(hot_size_use, max(1, q_bound) * topk)
+            max_union_use = min(hot_size_use, self.max_decode_query_len * topk)
             resident_bt = st.resident_bt if use_resident_tail else None
 
         # Execute directly on the active compute stream (avoids 16 CUDA Event
