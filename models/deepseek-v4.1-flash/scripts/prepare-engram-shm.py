@@ -213,11 +213,27 @@ def main() -> int:
     ap.add_argument("--num-shards", type=int, default=4, help="Disjoint shards per layer (default: 4)")
     ap.add_argument("--force", action="store_true", help="Rebuild even if manifest matches")
     ap.add_argument("--dry-run", action="store_true", help="Compute layout and print plan only")
+    ap.add_argument(
+        "--direct-manifest",
+        action="store_true",
+        help="Write a checkpoint-direct manifest.json with safetensors byte offsets for "
+        "VLLM_DSV41_ENGRAM_STORAGE=ssd (no shard files copied)",
+    )
+    ap.add_argument(
+        "--container-model-dir",
+        default=None,
+        help="Optional container-side model path prefix for --direct-manifest "
+        "(e.g. /models/DeepSeek-V4.1-Flash-1017; defaults to --model-dir)",
+    )
     args = ap.parse_args()
 
     model_dir = Path(args.model_dir).resolve()
     out_dir = Path(args.out_dir)
     num_shards = int(args.num_shards)
+    direct = bool(args.direct_manifest)
+    manifest_model_dir = (
+        Path(args.container_model_dir) if args.container_model_dir else model_dir
+    )
 
     cfg = _load_text_config(model_dir)
     layout = _compute_engram_layout(cfg)
@@ -229,8 +245,9 @@ def main() -> int:
     heads_per_shard = layout["n_hash_cols"] // num_shards
 
     manifest: dict = {
-        "version": 1,
-        "model_dir": str(model_dir),
+        "version": 2 if direct else 1,
+        **({"source": "checkpoint-direct"} if direct else {}),
+        "model_dir": str(manifest_model_dir),
         "num_shards": num_shards,
         "layers": {},
     }
@@ -261,26 +278,46 @@ def main() -> int:
             rows = v1 - v0
             w_exact = rows * layout["row_bytes"]
             s_exact = rows * layout["scale_dim"]
-            w_aligned = _align_up(w_exact)
-            s_aligned = _align_up(s_exact)
-            wf_name = f"layer_{lid}_s{sid}_w.bin"
-            sf_name = f"layer_{lid}_s{sid}_s.bin"
-            shards_meta.append(
-                {
-                    "shard_id": sid,
-                    "vocab_start": v0,
-                    "vocab_end": v1,
-                    "weight_file": wf_name,
-                    "scale_file": sf_name,
-                    "weight_exact_bytes": w_exact,
-                    "scale_exact_bytes": s_exact,
-                    "weight_file_bytes": w_aligned,
-                    "scale_file_bytes": s_aligned,
-                }
-            )
-            copy_jobs.append((w_file, w_off + v0 * layout["row_bytes"], w_exact, out_dir / wf_name))
-            copy_jobs.append((s_file, s_off + v0 * layout["scale_dim"], s_exact, out_dir / sf_name))
-            total_bytes += w_aligned + s_aligned
+            w_shard_off = w_off + v0 * layout["row_bytes"]
+            s_shard_off = s_off + v0 * layout["scale_dim"]
+            if direct:
+                shards_meta.append(
+                    {
+                        "shard_id": sid,
+                        "vocab_start": v0,
+                        "vocab_end": v1,
+                        "weight_file": str(manifest_model_dir / w_file.name),
+                        "scale_file": str(manifest_model_dir / s_file.name),
+                        "weight_exact_bytes": w_exact,
+                        "scale_exact_bytes": s_exact,
+                        "weight_byte_offset": w_shard_off,
+                        "scale_byte_offset": s_shard_off,
+                        "weight_file_bytes": w_exact,
+                        "scale_file_bytes": s_exact,
+                    }
+                )
+                total_bytes += w_exact + s_exact
+            else:
+                w_aligned = _align_up(w_exact)
+                s_aligned = _align_up(s_exact)
+                wf_name = f"layer_{lid}_s{sid}_w.bin"
+                sf_name = f"layer_{lid}_s{sid}_s.bin"
+                shards_meta.append(
+                    {
+                        "shard_id": sid,
+                        "vocab_start": v0,
+                        "vocab_end": v1,
+                        "weight_file": wf_name,
+                        "scale_file": sf_name,
+                        "weight_exact_bytes": w_exact,
+                        "scale_exact_bytes": s_exact,
+                        "weight_file_bytes": w_aligned,
+                        "scale_file_bytes": s_aligned,
+                    }
+                )
+                copy_jobs.append((w_file, w_shard_off, w_exact, out_dir / wf_name))
+                copy_jobs.append((s_file, s_shard_off, s_exact, out_dir / sf_name))
+                total_bytes += w_aligned + s_aligned
 
         w_stat = w_file.stat()
         manifest["layers"][str(lid)] = {
@@ -310,6 +347,13 @@ def main() -> int:
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    if direct:
+        tmp_manifest = out_dir / "manifest.json.tmp"
+        tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, out_dir / "manifest.json")
+        print(f"Wrote checkpoint-direct SSD manifest: {out_dir / 'manifest.json'}")
+        return 0
+
     if not args.force and _is_manifest_valid(out_dir, manifest):
         print("Engram SHM manifest & all shards already valid — skipping copy.")
         return 0

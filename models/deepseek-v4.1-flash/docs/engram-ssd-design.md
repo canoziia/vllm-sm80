@@ -49,17 +49,17 @@ graph 内（FULL_DECODE_ONLY，30/30 捕获成功）：
 ```
 
 主线程全程不阻塞（D2H `non_blocking`、host 回调异步、主 stream 只 `wait_event`），
-**表不进内存**（每层 pinned staging ≈ 3072×6×258 B ≈ 4.8 MB + 8 GiB GPU 行缓存）。
+**完整表不进内存**（每层每卡仅占 pinned staging ≈ 5 MB + 可配 CPU RAM 4-way 行缓存 `VLLM_DSV41_ENGRAM_SSD_CACHE_GIB`，默认 `8 GiB/层/卡`，即 TP4 下 `2 × 4 × 8 = 64 GiB` 宿主内存）。
 
 ## 为何 SSD 直读能省 137 GiB
 
 | | REGISTER=1（改造前） | SSD 直读（本仓库） |
 |---|---|---|
-| 表驻留形态 | cudaHostRegister → anon + mlock | 从 safetensors 直读，**零常驻** |
-| 常驻 RAM | **188.8 GiB 死占** | 只有 8 GiB GPU 行缓存 + ~5 MB staging/层 |
-| 冷数据位置 | 无（全在 RAM） | **傲腾盘 `/mnt/nvme-model`** |
+| 表驻留形态 | cudaHostRegister → anon + mlock | 从 safetensors 直读，**零全表常驻** |
+| 常驻 RAM | **188.8 GiB mlock 死占** | 按需可配的 CPU 4-way 行缓存（`2 × TP × cache_gib`）+ ~5 MB staging/层 |
+| 冷数据位置 | 无（全在 RAM） | **傲腾/高速 NVMe 盘** |
 | GPU 读表 | UVA 原生查表（零拷贝） | CPU 读盘 → pinned staging → async H2D → Triton dequant |
-| 实测 DS cgroup | 204.2 GiB | **66.6 GiB（省 137 GiB）** |
+| 实测 DS cgroup | 204.2 GiB | **66.6–78.6 GiB（省 ~137 GiB）** |
 
 ## 与上游相同路径的 C++ 后端
 

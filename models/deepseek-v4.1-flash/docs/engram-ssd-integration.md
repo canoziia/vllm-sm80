@@ -52,7 +52,7 @@ patch model_runner.py < repo-ngram-optane/patches/model_runner.py.diff
 
 ## compose ENV
 
-见 [`../scripts/deploy-env.md`](../scripts/deploy-env.md)，核心 6 个变量：
+见 [`deploy-env.example.yml`](./deploy-env.example.yml)，核心 6 个变量：
 
 ```yaml
 VLLM_DSV41_ENGRAM_STORAGE: "ssd"

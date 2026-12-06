@@ -4,7 +4,7 @@
  "model_dir": "/models/<MODEL_DIR>",
  "num_shards": "<NUM_SHARDS>",
  "layers": {
-  "<ENGRAAM_LAYER_ID>": {
+  "<ENGRAM_LAYER_ID>": {
    "dim": "<HEAD_DIM>",
    "block_size": "<QUANT_BLOCK>",
    "packed_fp4": false,

@@ -78,6 +78,7 @@ validate_vllm_tree() {
     "$src/vllm/dsv41_opt_profile.py" \
     "$src/vllm/v1/core/sched/dsv41_prefill_sched.py" \
     "$src/vllm/models/deepseek_v41/common/engram.py" \
+    "$src/vllm/models/deepseek_v41/common/engram_ssd.py" \
     "$src/vllm/models/deepseek_v41/attention.py" \
     "$src/vllm/models/deepseek_v41/compressor.py" \
     "$src/vllm/models/deepseek_v41/nvidia/model.py" \

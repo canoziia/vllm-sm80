@@ -1,6 +1,6 @@
 # 实测数据与门禁判定
 
-全部为 760（6×CMP 170HX，251.4 GiB RAM）实测。
+全部为 4×CMP 170HX（251.4 GiB RAM，Intel Optane SSD）实测。
 对比对象：`REGISTER=1` pinned+UVA 基线（改造前） vs 本仓库 SSD 直读。
 
 ## 路线演进（实测）
@@ -84,9 +84,9 @@ anon + active_file 的合计，宿主 `MemAvailable` 仍有 **213 GiB**。
 
 ---
 
-## 12-04 在 760 上对 SSD 镜像做标准 22 点复测（`localhost/vllm-sm80-engram-ssd:2`）
+## 标准 22 点复测（`scripts/run-standard-benchmark.sh`）
 
-用上游 `scripts/run-standard-benchmark.sh`（`benchmark-vllm.mjs`，`max_tokens=500`，
+用本仓库 `scripts/run-standard-benchmark.sh`（`benchmark-vllm.mjs`，`max_tokens=500`，
 `salt` 去缓存）在同一台 4×CMP170HX 上复测（`max-model-len=430080`，故 prefill 只到 429K）：
 
 **Cold prefill（c=1, cached=0）**
@@ -112,7 +112,7 @@ anon + active_file 的合计，宿主 `MemAvailable` 仍有 **213 GiB**。
 > c=32 时请求流不同步，`full_batch_tok_s` 不可定义（客户端输出 `null`），只记 wall 聚合
 > `output_tok_s`；与早先 `ds41-bench-v10.js` 的 c32 口径不同，不要直接横比。
 
-**与 `:782`（同代码，REGISTER=1 时代基线）对照**：counting c1 676.9 vs 676.4、
+**与同代码 `REGISTER=1` 基线对照**：counting c1 676.9 vs 676.4、
 code c1 582.3 vs 577.5、prose c1 249.3 vs 242.5、c8 2512/2101/968 vs 2477/1927/910 ——
 全部落在同档或略优；prefill 各档亦持平或更好。**SSD 直读不带来性能回退**。
 

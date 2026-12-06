@@ -27,10 +27,22 @@ compute stream waits on a CUDA event. That composes with the existing decode gra
 
 ## Enable
 
-Set the env in `deploy-env.example.yml`:
+Generate a checkpoint-direct `manifest.json` (zero data copy):
+
+```bash
+python3 models/deepseek-v4.1-flash/scripts/prepare-engram-shm.py \
+  --model-dir /path/to/DeepSeek-V4.1-Flash-1017 \
+  --out-dir /path/to/engram-manifest \
+  --container-model-dir /models/DeepSeek-V4.1-Flash-1017 \
+  --num-shards 4 \
+  --direct-manifest
+```
+
+Then set the env in `deploy-env.example.yml`:
 `VLLM_DSV41_ENGRAM_STORAGE=ssd`, `VLLM_DSV41_ENGRAM_SHM_REGISTER=0`,
-`VLLM_DSV41_ENGRAM_SSD_CACHE_GIB=8`, plus a `manifest.json` (see
-`manifest.example.json`) and the checkpoint mounted read-only.
+`VLLM_DSV41_ENGRAM_SSD_CACHE_GIB=8` (per-layer, per-rank **CPU RAM** 4-way
+row cache: `2 layers × TP × cache_gib`, e.g. `64 GiB` host RAM at `TP=4, cache_gib=8`),
+mount `/path/to/engram-manifest` to `/engram-shm:ro`, and mount the checkpoint read-only.
 
 Rollback = unset these env vars / set `STORAGE` back to the default and restart
 the engine; no rebuild required.
@@ -38,8 +50,8 @@ the engine; no rebuild required.
 ## Status
 
 Development preview. Measured on 4× CMP 170HX (SM80, 80 GB, PMEM-class Optane
-disk) at `:782`: decode c1 counting 676.4 / code 577.5 / prose 242.5 tok/s,
-prefill 859K 8101.6 tok/s, host 66.6 GiB. See
+disk): decode c1 counting 676.9 / code 582.3 / prose 249.3 tok/s,
+prefill 859K 8101.6 tok/s, cgroup anon 66.6–78.6 GiB (down from ~204 GiB). See
 `engram-ssd-benchmark.md` for the full c1..c32 and prefill tables.
 
 ## Known limits
