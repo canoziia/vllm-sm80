@@ -189,7 +189,7 @@
       "id": 3,
       "type": "stat",
       "title": "Prompt tokens/s",
-      "description": "sum over role!=decode",
+      "description": "sum over role!=prefill (all user prompts, incl. prefill bypass)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -206,7 +206,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
+          "expr": "sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval]))",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -240,7 +240,7 @@
       "id": 4,
       "type": "stat",
       "title": "Uncached prompt tokens/s",
-      "description": "all roles, source=local_compute",
+      "description": "all roles, source=local_compute (prefill + decode bypass compute)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -291,7 +291,7 @@
       "id": 5,
       "type": "stat",
       "title": "Total cache hit rate",
-      "description": "cached / total user prompt tokens (role!=decode)",
+      "description": "effective cached / total user prompt tokens = 1 - local_compute(all) / prompt(role!=prefill)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -308,7 +308,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_cached_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval])) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
+          "expr": "clamp_min((sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval])) - sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",source=\"local_compute\"}[$__rate_interval]))) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval])), 0)",
           "legendFormat": "",
           "refId": "A",
           "range": true,
@@ -762,7 +762,7 @@
       "id": 13,
       "type": "stat",
       "title": "User prompt tokens",
-      "description": "total over dashboard time range (role!=decode)",
+      "description": "total over dashboard time range (role!=prefill, incl. prefill bypass)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -779,7 +779,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(increase(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__range]))",
+          "expr": "sum(increase(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__range]))",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -812,7 +812,7 @@
       "id": 14,
       "type": "stat",
       "title": "Cached prompt tokens",
-      "description": "local + external cache over dashboard time range (role!=decode)",
+      "description": "effective cached prompt tokens over time range = user prompt(role!=prefill) - local_compute(all)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -829,7 +829,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(increase(vllm:prompt_tokens_cached_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__range]))",
+          "expr": "clamp_min(sum(increase(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__range])) - sum(increase(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",source=\"local_compute\"}[$__range])), 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -1156,7 +1156,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "Prompt tokens/s breakdown (Uncached + LMCache L2/L1 + GPU cache)",
-      "description": "exact additive stacked breakdown of user prompt tokens/s (role!=decode): uncached + LMCache L2 + LMCache L1 + GPU cache = total",
+      "description": "exact additive breakdown matching router usage: uncached (all roles) + LMCache L2/L1 (role!=decode) + effective GPU cache = total user prompts (role!=prefill)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1173,7 +1173,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"local_compute\"}[$__rate_interval]))",
+          "expr": "sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",source=\"local_compute\"}[$__rate_interval]))",
           "legendFormat": "uncached (local_compute)",
           "refId": "A",
           "range": true,
@@ -1184,7 +1184,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval]))) * ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0))",
+          "expr": "((sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval])) or vector(0))) * ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0))",
           "legendFormat": "LMCache L2 (NVMe)",
           "refId": "B",
           "range": true,
@@ -1195,7 +1195,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval]))) * (1 - ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0)))",
+          "expr": "((sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval])) or vector(0))) * (1 - ((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{job=\"lmcache\",server=~\"$server\"}[$__rate_interval])), 1)) or vector(0)))",
           "legendFormat": "LMCache L1 (RAM)",
           "refId": "C",
           "range": true,
@@ -1206,7 +1206,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"local_cache_hit\"}[$__rate_interval]))",
+          "expr": "clamp_min((sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval]))) - (sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",source=\"local_compute\"}[$__rate_interval]))) - ((sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\",source=\"external_kv_transfer\"}[$__rate_interval])) or vector(0))), 0)",
           "legendFormat": "GPU cache",
           "refId": "D",
           "range": true,
@@ -1330,7 +1330,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(rate(vllm:prompt_tokens_cached_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval])) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[$__rate_interval]))",
+          "expr": "clamp_min((sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval])) - sum(rate(vllm:prompt_tokens_by_source_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",source=\"local_compute\"}[$__rate_interval]))) / sum(rate(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[$__rate_interval])), 0)",
           "legendFormat": "total cache hit",
           "refId": "A",
           "range": true,
@@ -1992,7 +1992,7 @@
       "id": 29,
       "type": "timeseries",
       "title": "Prompt tokens/s by source (stacked per instance)",
-      "description": "",
+      "description": "raw per-instance breakdown (all roles; in PD, non-bypassed prompts are reported by both prefill and decode)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3080,7 +3080,7 @@
       "id": 42,
       "type": "timeseries",
       "title": "User prompt tokens per day (last 30d)",
-      "description": "fixed 30d window, 1d steps; role!=decode",
+      "description": "fixed 30d window, 1d steps; role!=prefill (all user prompts, incl. prefill bypass)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3097,7 +3097,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (increase(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"decode\"}[1d]))",
+          "expr": "sum by (instance) (increase(vllm:prompt_tokens_total{job=\"vllm\",server=~\"$server\",instance=~\"$instance\",role=~\"$role\",role!=\"prefill\"}[1d]))",
           "legendFormat": "{{instance}}",
           "refId": "A",
           "range": true,
@@ -3858,7 +3858,7 @@
           },
           "options": {
             "mode": "markdown",
-            "content": "**PD Accounting (no double counting)**: every target carries a `role` label (`prefill` / `decode` / `unified`, inferred from `VLLM_METRICS_TARGETS` or set via `;role=`).\nIn a PD pair, prefill emits 1 token and decode re-accounts the same prompt, so:\n- **Generation tokens & finished requests**: exclude `role=\"prefill\"`.\n- **User prompt tokens & total cache hit rate**: exclude `role=\"decode\"`.\n- **Uncached prompt compute (`local_compute`)**: summed across all roles (2P prefill + 4D short-prompt/tail compute, no overlap).\n- **LMCache L1 / L2 hit rates & token rates**: from `lmcache_mp_lookup_hit_{l1,l2}_tokens_total`.\n\n**DSpark Speculative Decoding (step-weighted, not per-request average)**:\n- **Mean accepted length (tok/step)** = `1 + rate(accepted_tokens) / rate(drafts)` (true step-weighted committed tokens per decode step).\n- **Mean K (verified)** = `rate(verified_tokens) / rate(drafts)` (average adaptive verification depth `K`).\n- **Per-position acceptance (pos 1..5)** = `rate(accepted_per_pos[i]) / rate(verified_per_pos[i])` (normalized by actual verified steps at each position, accurate under adaptive `K`)."
+            "content": "**PD + Prefill-Bypass Accounting (matches router-returned `usage`, no double counting)**: every target carries a `role` label (`prefill` / `decode` / `unified`, inferred from `VLLM_METRICS_TARGETS` or set via `;role=`).\nEvery user request completes on `decode` (or `unified`), including requests that bypass `prefill` via KVEvents / short-prompt routing, so:\n- **Generation tokens, user prompt tokens & finished requests**: exclude `role=\"prefill\"`.\n- **Uncached prompt compute (`local_compute`)**: summed across all roles (`prefill` + `decode` + `unified`, no overlap).\n- **Effective cached prompt tokens & total cache hit rate**: `user_prompt(role!=prefill) - local_compute(all roles)`, matching router-reported `cached_tokens`.\n- **LMCache L1 / L2 historical hits**: `external_kv_transfer` on `role!=\"decode\"` (excludes intra-request `prefill -> decode` handoff), split by `lmcache_mp_lookup_hit_{l1,l2}_tokens_total` share.\n\n**DSpark Speculative Decoding (step-weighted, not per-request average)**:\n- **Mean accepted length (tok/step)** = `1 + rate(accepted_tokens) / rate(drafts)` (true step-weighted committed tokens per decode step).\n- **Mean K (verified)** = `rate(verified_tokens) / rate(drafts)` (average adaptive verification depth `K`).\n- **Per-position acceptance (pos 1..5)** = `rate(accepted_per_pos[i]) / rate(verified_per_pos[i])` (normalized by actual verified steps at each position, accurate under adaptive `K`)."
           }
         }
       ]

@@ -155,16 +155,16 @@ def table(title, targets, x, y, w=24, h=8, unit="short"):
 
 
 GEN = f'vllm:generation_tokens_total{{{F},role!="prefill"}}'
-PROMPT = f'vllm:prompt_tokens_total{{{F},role!="decode"}}'
-PROMPT_CACHED = f'vllm:prompt_tokens_cached_total{{{F},role!="decode"}}'
+PROMPT = f'vllm:prompt_tokens_total{{{F},role!="prefill"}}'
+LOCAL_COMPUTE = f'vllm:prompt_tokens_by_source_total{{{F},source="local_compute"}}'
 REQ = f'vllm:request_success_total{{{F},role!="prefill"}}'
 
-NOTE = """**PD Accounting (no double counting)**: every target carries a `role` label (`prefill` / `decode` / `unified`, inferred from `VLLM_METRICS_TARGETS` or set via `;role=`).
-In a PD pair, prefill emits 1 token and decode re-accounts the same prompt, so:
-- **Generation tokens & finished requests**: exclude `role="prefill"`.
-- **User prompt tokens & total cache hit rate**: exclude `role="decode"`.
-- **Uncached prompt compute (`local_compute`)**: summed across all roles (2P prefill + 4D short-prompt/tail compute, no overlap).
-- **LMCache L1 / L2 hit rates & token rates**: from `lmcache_mp_lookup_hit_{l1,l2}_tokens_total`.
+NOTE = """**PD + Prefill-Bypass Accounting (matches router-returned `usage`, no double counting)**: every target carries a `role` label (`prefill` / `decode` / `unified`, inferred from `VLLM_METRICS_TARGETS` or set via `;role=`).
+Every user request completes on `decode` (or `unified`), including requests that bypass `prefill` via KVEvents / short-prompt routing, so:
+- **Generation tokens, user prompt tokens & finished requests**: exclude `role="prefill"`.
+- **Uncached prompt compute (`local_compute`)**: summed across all roles (`prefill` + `decode` + `unified`, no overlap).
+- **Effective cached prompt tokens & total cache hit rate**: `user_prompt(role!=prefill) - local_compute(all roles)`, matching router-reported `cached_tokens`.
+- **LMCache L1 / L2 historical hits**: `external_kv_transfer` on `role!="decode"` (excludes intra-request `prefill -> decode` handoff), split by `lmcache_mp_lookup_hit_{l1,l2}_tokens_total` share.
 
 **DSpark Speculative Decoding (step-weighted, not per-request average)**:
 - **Mean accepted length (tok/step)** = `1 + rate(accepted_tokens) / rate(drafts)` (true step-weighted committed tokens per decode step).
@@ -180,22 +180,27 @@ def throughput():
     # ================================================================ 1. Overview KPIs
     p.append(row("Overview (filtered by server / role / instance)", y)); y += 1
     # Row 1: Live Throughput & Cache (4 wide cards, w=6 each)
+    cache_hit_rate = (
+        f"clamp_min((sum(rate({PROMPT}[{RI}])) - sum(rate({LOCAL_COMPUTE}[{RI}])))"
+        f" / sum(rate({PROMPT}[{RI}])), 0)"
+    )
     p += [
         stat("Generation tokens/s", f"sum(rate({GEN}[{RI}]))", 0, y, w=6,
              unit="none", decimals=1, color="green", desc="sum over role!=prefill"),
         stat("Prompt tokens/s", f"sum(rate({PROMPT}[{RI}]))", 6, y, w=6,
-             unit="none", decimals=1, color="blue", desc="sum over role!=decode"),
+             unit="none", decimals=1, color="blue",
+             desc="sum over role!=prefill (all user prompts, incl. prefill bypass)"),
         stat("Uncached prompt tokens/s",
-             f'sum(rate(vllm:prompt_tokens_by_source_total{{{F},source="local_compute"}}[{RI}]))',
+             f"sum(rate({LOCAL_COMPUTE}[{RI}]))",
              12, y, w=6, unit="none", decimals=1, color="orange",
-             desc="all roles, source=local_compute"),
+             desc="all roles, source=local_compute (prefill + decode bypass compute)"),
         stat("Total cache hit rate",
-             f"sum(rate({PROMPT_CACHED}[{RI}])) / sum(rate({PROMPT}[{RI}]))",
+             cache_hit_rate,
              18, y, w=6, unit="percentunit", decimals=1,
              thresholds=[{"color": "red", "value": None},
                          {"color": "yellow", "value": 0.5},
                          {"color": "green", "value": 0.8}],
-             desc="cached / total user prompt tokens (role!=decode)"),
+             desc="effective cached / total user prompt tokens = 1 - local_compute(all) / prompt(role!=prefill)"),
     ]
     y += 4
     # Row 2: Concurrency, DSpark & KV Pools (6 spacious cards)
@@ -235,10 +240,11 @@ def throughput():
              desc="total over dashboard time range (role!=prefill)"),
         stat("User prompt tokens", f"sum(increase({PROMPT}[$__range]))",
              4, y, w=4, unit="short", instant=True, color="blue",
-             desc="total over dashboard time range (role!=decode)"),
-        stat("Cached prompt tokens", f"sum(increase({PROMPT_CACHED}[$__range]))",
+             desc="total over dashboard time range (role!=prefill, incl. prefill bypass)"),
+        stat("Cached prompt tokens",
+             f"clamp_min(sum(increase({PROMPT}[$__range])) - sum(increase({LOCAL_COMPUTE}[$__range])), 0)",
              8, y, w=4, unit="short", instant=True, color="light-blue",
-             desc="local + external cache over dashboard time range (role!=decode)"),
+             desc="effective cached prompt tokens over time range = user prompt(role!=prefill) - local_compute(all)"),
         stat("Finished requests", f"sum(increase({REQ}[$__range]))",
              12, y, w=4, instant=True, color="blue",
              desc="total over dashboard time range (role!=prefill)"),
@@ -257,7 +263,9 @@ def throughput():
     y += 4
 
     # ======================================================= 2. Core Metrics (Top)
-    ext_prompt = f'sum(rate(vllm:prompt_tokens_by_source_total{{{F},role!="decode",source="external_kv_transfer"}}[{RI}]))'
+    prompt_total = f'sum(rate({PROMPT}[{RI}]))'
+    uncached_rate = f'sum(rate({LOCAL_COMPUTE}[{RI}]))'
+    ext_prompt = f'(sum(rate(vllm:prompt_tokens_by_source_total{{{F},role!="decode",source="external_kv_transfer"}}[{RI}])) or vector(0))'
     l2_share = f'((sum(rate(lmcache_mp_lookup_hit_l2_tokens_total{{{FL}}}[{RI}])) / clamp_min(sum(rate(lmcache_mp_lookup_hit_tokens_total{{{FL}}}[{RI}])), 1)) or vector(0))'
     p.append(row("Core Metrics (Throughput · Cache · Concurrency · DSpark)", y)); y += 1
     p += [
@@ -267,11 +275,10 @@ def throughput():
            0, y, w=12, unit="none",
            desc="per instance (all roles); total excludes role=prefill"),
         ts("Prompt tokens/s breakdown (Uncached + LMCache L2/L1 + GPU cache)", [
-            (f'sum(rate(vllm:prompt_tokens_by_source_total{{{F},role!="decode",source="local_compute"}}[{RI}]))',
-             "uncached (local_compute)", "A"),
+            (uncached_rate, "uncached (local_compute)", "A"),
             (f"({ext_prompt}) * {l2_share}", "LMCache L2 (NVMe)", "B"),
             (f"({ext_prompt}) * (1 - {l2_share})", "LMCache L1 (RAM)", "C"),
-            (f'sum(rate(vllm:prompt_tokens_by_source_total{{{F},role!="decode",source="local_cache_hit"}}[{RI}]))',
+            (f"clamp_min(({prompt_total}) - ({uncached_rate}) - ({ext_prompt}), 0)",
              "GPU cache", "D")],
            12, y, w=12, unit="none", stack=True,
            bold_names=(),
@@ -281,12 +288,12 @@ def throughput():
                "LMCache L1 (RAM)": "#5794F2",
                "GPU cache": "#73BF69",
            },
-           desc="exact additive stacked breakdown of user prompt tokens/s (role!=decode): uncached + LMCache L2 + LMCache L1 + GPU cache = total"),
+           desc="exact additive breakdown matching router usage: uncached (all roles) + LMCache L2/L1 (role!=decode) + effective GPU cache = total user prompts (role!=prefill)"),
     ]
     y += 10
     p += [
         ts("Cache hit rate (Total / GPU / LMCache L1 & L2)", [
-            (f"sum(rate({PROMPT_CACHED}[{RI}])) / sum(rate({PROMPT}[{RI}]))", "total cache hit", "A"),
+            (cache_hit_rate, "total cache hit", "A"),
             (f"sum by (instance) (rate(vllm:prefix_cache_hits_total{{{F}}}[{RI}])) / sum by (instance) (rate(vllm:prefix_cache_queries_total{{{F}}}[{RI}]))",
              "{{instance}} GPU cache", "B"),
             (f"sum by (instance) (rate(lmcache_mp_lookup_hit_tokens_total{{{FL}}}[{RI}])) / sum by (instance) (rate(lmcache_mp_lookup_requested_tokens_total{{{FL}}}[{RI}]))",
@@ -343,7 +350,8 @@ def throughput():
     p += [
         ts("Prompt tokens/s by source (stacked per instance)", [
             (f"sum by (instance, source) (rate(vllm:prompt_tokens_by_source_total{{{F}}}[{RI}]))",
-             "{{instance}} {{source}}", "A")], 0, y, w=12, unit="none", stack=True),
+             "{{instance}} {{source}}", "A")], 0, y, w=12, unit="none", stack=True,
+           desc="raw per-instance breakdown (all roles; in PD, non-bypassed prompts are reported by both prefill and decode)"),
         ts("Finished requests/s", [
             (f"sum by (instance) (rate(vllm:request_success_total{{{F}}}[{RI}]))", "{{instance}}", "A"),
             (f"sum(rate({REQ}[{RI}]))", "total", "B"),
@@ -391,7 +399,7 @@ def throughput():
         ts("User prompt tokens per day (last 30d)", [
             tgt(f"sum by (instance) (increase({PROMPT}[1d]))", "{{instance}}", "A", interval="1d")],
            16, y, w=8, unit="short", stack=True, bars=True,
-           desc="fixed 30d window, 1d steps; role!=decode"),
+           desc="fixed 30d window, 1d steps; role!=prefill (all user prompts, incl. prefill bypass)"),
     ]
     p[-2]["timeFrom"] = p[-1]["timeFrom"] = "30d"
     y += 10
