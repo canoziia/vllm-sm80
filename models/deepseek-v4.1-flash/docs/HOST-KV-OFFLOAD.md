@@ -58,7 +58,7 @@ flowchart TB
 
     subgraph DataPlane["CUDA-Graph-Safe Data Plane"]
         Res["hisparse_resolve_residency (native cr=1/2)"]
-        H2D["Adaptive GPU-Dynamic H2D:<br/>0 miss -> exit (~2 us) | small miss -> UVA __ldcg (~13-15 us)<br/>large miss -> optional 1/4 H2D + Bit-Exact Flag P2P AllGather"]
+        H2D["Direct 16B uint4 UVA H2D (`hisparse_gather_compact`):<br/>0 miss -> exit (~2 us) | miss -> UVA __ldcg (~13-15 us)"]
         D2H["Async 1/4 D2H Flush (block_id % 4 == rank, 512B-aligned)"]
     end
 
@@ -121,16 +121,12 @@ Each source layer owns one contiguous `gpu_slab` holding:
   allocations) + `_sync_resident_bt_hi_kernel` (~1.5 µs) update active request
   state and Tier-A/B tables cleanly inside FULL CUDA Graphs, masking padding
   rows (`request_state_indices == -1`) and resetting LRU state after capture.
-- **Adaptive GPU-Dynamic H2D**:
+- **Direct GPU-Dynamic H2D**:
   - `hisparse_resolve_residency` (`source_block_size = block_size // compress_ratio`)
     resolves Resident Tail + Hot-Buffer hits and emits deduplicated miss indices.
   - `total_misses == 0`: immediate exit (`~2 µs`).
-  - `0 < total_misses < T_p2p`: direct UVA `__ldcg` gather via
+  - `total_misses > 0`: direct 16B `uint4` UVA `__ldcg` gather via
     `hisparse_gather_compact` (`~13–15 µs` in FULL CUDA Graph).
-  - `total_misses >= T_p2p` (optional `VLLM_DSV41_DECODE_P2P=1`): symmetric
-    `1/4 H2D` + **bit-exact flag-based P2P AllGather** (no in-band
-    `0x80000000` Lamport sentinel, which would corrupt arbitrary NVFP4 `uint8`
-    payload bytes).
 - **Cache-Line-Safe `1/4 D2H`**: because each compressed KV record is `288 B`
   (not a multiple of `64 B`), `1/4 D2H` never splits odd/even rows across
   ranks; it flushes whole sealed blocks (`block_id % 4 == rank`, `512 B`-aligned)
@@ -183,5 +179,4 @@ with Sparse Host KV Offload sustains **`982 – 1,043 tok/s`** (`58–62 tok/s/r
 | `VLLM_DSV41_HOT_HI_TIER_MAX_REQS` | `32` | Max concurrency for Tier-A high-capacity Hot-Buffer |
 | `VLLM_DSV41_HOT_HI_SLOTS` | `4096` | Tier-A Hot-Buffer slots/req (`c <= 32`) |
 | `VLLM_DSV41_HOT_SLOTS_CR2` / `CR1` | auto (`1024` if `max_seqs>32`, else `4096`) | Optional override for Tier-B / single-tier Hot-Buffer slots/req |
-| `VLLM_DSV41_DECODE_P2P` | `0` | Optional `1/4 H2D` + bit-exact Flag P2P AllGather for large miss batches (`>= VLLM_DSV41_H2D_P2P_THRESHOLD`, default `2048`) |
 | `VLLM_DSV41_HOST_KV_GB` | `0` (auto-sized to GPU Indexer blocks) | Optional shared Host RAM pool cap in GiB |
