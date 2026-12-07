@@ -2368,7 +2368,7 @@ class ParallelEngramEmbedding(nn.Module):
         return self._default_cpu_threads
 
     def should_use_cpu_prefetch(self, num_tokens: int) -> bool:
-        if not self.cpu_offload:
+        if not self.cpu_offload or getattr(self, "_ssd", None) is not None:
             return False
         if getattr(self, "_shm_cpu_only", False):
             return (
