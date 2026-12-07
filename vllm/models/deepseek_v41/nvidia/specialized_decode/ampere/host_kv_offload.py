@@ -28,14 +28,9 @@ Architecture overview:
        `cmp_block_bytes` stride, `SparseMlaPartial` / `SparseMlaMerge` CuTe DSL
        kernels require ZERO modifications.
     4. Decode reads use compiled `hisparse_resolve_residency` (passing
-       `source_block_size = block_size // compress_ratio`) followed by an
-       adaptive GPU-dynamic H2D gather:
-         - total_misses == 0: immediate exit (~2 us)
-         - 0 < total_misses < T_p2p (or world == 1): direct UVA `__ldcg`
-           via `hisparse_gather_compact` (~13-15 us in FULL CUDA Graph)
-         - total_misses >= T_p2p and world > 1: symmetric 1/4 H2D + bit-exact
-           flag-based P2P AllGather (NO in-band 0x80000000 Lamport sentinel!)
-           + scatter to Hot-Buffer.
+       `source_block_size = block_size // compress_ratio`) followed by direct
+       16B `uint4` UVA `__ldcg` gather via `hisparse_gather_compact`
+       (~2 us on 0 misses, ~13-15 us in FULL CUDA Graph on small misses).
     5. Prefill uses the same sparse Top-512 gather into a separate temporary
        GPU staging buffer (SM80 prefill is already sparse and never needs to
        stage full context KV).
@@ -51,7 +46,6 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-import torch.distributed._symmetric_memory as symm_mem
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -61,41 +55,13 @@ logger = init_logger(__name__)
 
 NVFP4_RECORD_BYTES = 288
 ACTIVE_TAIL_BLOCKS = 2
-P2P_RING_GENERATIONS = 3
+PREFILL_ALLGATHER_MIN_ROWS = 768
 # Default KV source layers in DeepSeek-V4.1-Flash
 DEFAULT_KV_SOURCE_LAYERS = (2, 8, 14, 20)
 
 
 def host_kv_offload_enabled() -> bool:
     return os.environ.get("VLLM_DSV41_HOST_KV_OFFLOAD", "0") == "1"
-
-
-_P2P_U4_FN = None
-_P2P_U4_TRIED = False
-
-
-def _get_p2p_u4_fn():
-    global _P2P_U4_FN, _P2P_U4_TRIED
-    if _P2P_U4_TRIED:
-        return _P2P_U4_FN
-    _P2P_U4_TRIED = True
-    if os.environ.get("VLLM_DSV41_DECODE_P2P_CPP", "1") == "0":
-        return None
-    try:
-        from vllm import _dsv41_pcie_dma_C  # type: ignore[attr-defined]
-
-        fn = getattr(_dsv41_pcie_dma_C, "hisparse_gather_adaptive_p2p_u4", None)
-        _P2P_U4_FN = fn
-    except Exception:
-        try:
-            import _dsv41_pcie_dma_C  # type: ignore[import-not-found]
-
-            _P2P_U4_FN = getattr(
-                _dsv41_pcie_dma_C, "hisparse_gather_adaptive_p2p_u4", None
-            )
-        except Exception:
-            _P2P_U4_FN = None
-    return _P2P_U4_FN
 
 
 def _env_int(name: str, default: int) -> int:
@@ -185,364 +151,6 @@ def _sync_resident_bt_hi_kernel(
         v = tl.load(src_base + offs, mask=m, other=0)
         tl.store(dst_base + offs, v, mask=m)
         p += BLOCK_P
-
-
-@triton.jit
-def _compact_swap_plan_kernel(
-    swap_h_ptr,
-    swap_d_ptr,
-    swap_c_ptr,
-    flat_h_ptr,
-    flat_d_ptr,
-    total_misses_ptr,
-    num_rows,
-    topk,
-    max_flat_misses,
-    BLOCK_T: tl.constexpr,
-):
-    """Single-CTA prefix-sum & compaction of `(swap_h, swap_d, swap_c)` into
-    contiguous 1D `(flat_h, flat_d)` + scalar `total_misses` on GPU."""
-    # Single CTA (program_id == 0) handles up to ~192 decode rows in ~3 us.
-    if tl.program_id(0) != 0:
-        return
-    running = tl.zeros((), dtype=tl.int32)
-    offs_k = tl.arange(0, BLOCK_T)
-    for row in range(num_rows):
-        cnt = tl.load(swap_c_ptr + row)
-        if cnt > 0:
-            # Clamp to buffer capacity for safety
-            avail = max_flat_misses - running
-            take = tl.minimum(cnt, tl.maximum(avail, 0))
-            if take > 0:
-                base_in = row * topk
-                for k0 in range(0, topk, BLOCK_T):
-                    k = k0 + offs_k
-                    m = k < take
-                    h_val = tl.load(swap_h_ptr + base_in + k, mask=m, other=0)
-                    d_val = tl.load(swap_d_ptr + base_in + k, mask=m, other=-1)
-                    tl.store(flat_h_ptr + running + k, h_val, mask=m)
-                    tl.store(flat_d_ptr + running + k, d_val, mask=m)
-                running = running + take
-    tl.store(total_misses_ptr, running)
-
-
-@triton.jit
-def _gather_from_host_to_flat_kernel(
-    host_ptr_i64: tl.int64,
-    flat_h_ptr,
-    total_misses_ptr,
-    out_ptr,
-    rank: tl.int32,
-    world: tl.int32,
-    ROW_U32: tl.constexpr,
-    BLOCK_U32: tl.constexpr,
-):
-    """Pull this rank's contiguous 1/world shard of missed 288 B rows from
-    pinned Host RAM via UVA `.cg` into contiguous GPU `out_ptr[0:chunk]`."""
-    total = tl.load(total_misses_ptr)
-    if total <= 0:
-        return
-    chunk = (total + world - 1) // world
-    lo = rank * chunk
-    hi = tl.minimum(total, lo + chunk)
-    my_count = hi - lo
-    if my_count <= 0:
-        return
-
-    pid = tl.program_id(0)
-    num_ctas = tl.num_programs(0)
-    host_base = tl.cast(host_ptr_i64, tl.pointer_type(tl.uint32))
-    offs = tl.arange(0, BLOCK_U32)
-    mask = offs < ROW_U32
-
-    i = pid
-    while i < my_count:
-        g_row = tl.load(flat_h_ptr + lo + i).to(tl.int64)
-        vals = tl.load(
-            host_base + g_row * ROW_U32 + offs,
-            mask=mask,
-            other=0,
-            cache_modifier=".cg",
-        )
-        tl.store(out_ptr + i * ROW_U32 + offs, vals, mask=mask)
-        i += num_ctas
-
-
-@triton.jit
-def _scatter_flat_to_hot_kernel(
-    flat_src_ptr,
-    flat_d_ptr,
-    total_misses_ptr,
-    hot_ptr,
-    hot_block_size: tl.int32,
-    hot_block_stride_u32: tl.int64,
-    ROW_U32: tl.constexpr,
-    BLOCK_U32: tl.constexpr,
-):
-    """Scatter gathered contiguous rows `[0:total]` into paged `hot_cache`
-    using physical row slots in `flat_d_ptr`."""
-    total = tl.load(total_misses_ptr)
-    if total <= 0:
-        return
-    pid = tl.program_id(0)
-    num_ctas = tl.num_programs(0)
-    offs = tl.arange(0, BLOCK_U32)
-    mask = offs < ROW_U32
-
-    i = pid
-    while i < total:
-        d_slot = tl.load(flat_d_ptr + i)
-        if d_slot >= 0:
-            blk = (d_slot // hot_block_size).to(tl.int64)
-            rem = (d_slot % hot_block_size).to(tl.int64)
-            vals = tl.load(flat_src_ptr + i * ROW_U32 + offs, mask=mask, other=0)
-            tl.store(
-                hot_ptr + blk * hot_block_stride_u32 + rem * ROW_U32 + offs,
-                vals,
-                mask=mask,
-            )
-        i += num_ctas
-
-
-@triton.jit
-def _uva_direct_gather_flat_kernel(
-    host_ptr_i64: tl.int64,
-    flat_h_ptr,
-    flat_d_ptr,
-    total_misses_ptr,
-    hot_ptr,
-    hot_block_size: tl.int32,
-    hot_block_stride_u32: tl.int64,
-    ROW_U32: tl.constexpr,
-    BLOCK_U32: tl.constexpr,
-):
-    """Direct UVA `.cg` gather from pinned Host RAM straight into paged
-    `hot_cache` (used when `world == 1` or `total_misses < T_p2p`)."""
-    total = tl.load(total_misses_ptr)
-    if total <= 0:
-        return
-    pid = tl.program_id(0)
-    num_ctas = tl.num_programs(0)
-    host_base = tl.cast(host_ptr_i64, tl.pointer_type(tl.uint32))
-    offs = tl.arange(0, BLOCK_U32)
-    mask = offs < ROW_U32
-
-    i = pid
-    while i < total:
-        d_slot = tl.load(flat_d_ptr + i)
-        if d_slot >= 0:
-            g_row = tl.load(flat_h_ptr + i).to(tl.int64)
-            blk = (d_slot // hot_block_size).to(tl.int64)
-            rem = (d_slot % hot_block_size).to(tl.int64)
-            vals = tl.load(
-                host_base + g_row * ROW_U32 + offs,
-                mask=mask,
-                other=0,
-                cache_modifier=".cg",
-            )
-            tl.store(
-                hot_ptr + blk * hot_block_stride_u32 + rem * ROW_U32 + offs,
-                vals,
-                mask=mask,
-            )
-        i += num_ctas
-
-
-@triton.jit
-def _p2p_push_shard_dynamic_kernel(
-    host_ptr_i64: tl.int64,
-    flat_h_ptr,
-    flat_d_ptr,
-    total_misses_ptr,
-    hot_ptr,
-    peer_staging_ptrs,  # int64[world]: symmetric staging buffers
-    step_seq_ptr,       # int32[1]: monotonic step counter on this GPU
-    hot_block_size: tl.int32,
-    hot_block_stride_u32: tl.int64,
-    p2p_threshold: tl.int32,
-    max_rows_per_gen: tl.int32,
-    rank: tl.int32,
-    world: tl.int32,
-    ROW_U32: tl.constexpr,
-    BLOCK_U32: tl.constexpr,
-    NUM_GENS: tl.constexpr,
-):
-    """GPU-dynamic, 100% bit-exact, FULL CUDA-Graph-safe adaptive H2D kernel.
-
-    - If total_misses == 0: returns immediately (~2 us).
-    - If world == 1 or total_misses < p2p_threshold: direct UVA `.cg` into
-      `hot_ptr` (zero P2P traffic!).
-    - If world > 1 and total_misses >= p2p_threshold:
-      1) Each rank pulls ONLY its 1/world contiguous shard from pinned Host
-         RAM via UVA `.cg` (1x total PCIe uplink instead of 4x!).
-      2) Writes its shard directly to its own `hot_ptr` AND pushes exact
-         bytes into each peer's symmetric staging slot for `gen = (seq+1) % 3`
-         (NO in-band sentinel — 100% bit-exact for arbitrary uint8 NVFP4!).
-    """
-    total = tl.load(total_misses_ptr)
-    if total <= 0:
-        return
-
-    pid = tl.program_id(0)
-    num_ctas = tl.num_programs(0)
-    host_base = tl.cast(host_ptr_i64, tl.pointer_type(tl.uint32))
-    offs = tl.arange(0, BLOCK_U32)
-    mask = offs < ROW_U32
-
-    if world <= 1 or total < p2p_threshold:
-        i = pid
-        while i < total:
-            d_slot = tl.load(flat_d_ptr + i)
-            if d_slot >= 0:
-                g_row = tl.load(flat_h_ptr + i).to(tl.int64)
-                blk = (d_slot // hot_block_size).to(tl.int64)
-                rem = (d_slot % hot_block_size).to(tl.int64)
-                vals = tl.load(
-                    host_base + g_row * ROW_U32 + offs,
-                    mask=mask,
-                    other=0,
-                    cache_modifier=".cg",
-                )
-                tl.store(
-                    hot_ptr + blk * hot_block_stride_u32 + rem * ROW_U32 + offs,
-                    vals,
-                    mask=mask,
-                )
-            i += num_ctas
-        return
-
-    # Symmetric 1/world H2D + 1-hop direct P2P push
-    seq = tl.load(step_seq_ptr) + 1
-    gen = (seq % NUM_GENS).to(tl.int64)
-    gen_offset_u32 = gen * max_rows_per_gen.to(tl.int64) * ROW_U32
-
-    chunk = (total + world - 1) // world
-    lo = rank * chunk
-    hi = tl.minimum(total, lo + chunk)
-    my_count = hi - lo
-
-    i = pid
-    while i < my_count:
-        idx = lo + i
-        g_row = tl.load(flat_h_ptr + idx).to(tl.int64)
-        d_slot = tl.load(flat_d_ptr + idx)
-        vals = tl.load(
-            host_base + g_row * ROW_U32 + offs,
-            mask=mask,
-            other=0,
-            cache_modifier=".cg",
-        )
-        # Local hot_cache write
-        if d_slot >= 0:
-            blk = (d_slot // hot_block_size).to(tl.int64)
-            rem = (d_slot % hot_block_size).to(tl.int64)
-            tl.store(
-                hot_ptr + blk * hot_block_stride_u32 + rem * ROW_U32 + offs,
-                vals,
-                mask=mask,
-            )
-        # Push to every peer's symmetric staging buffer (bit-exact)
-        dst_row_off = gen_offset_u32 + idx.to(tl.int64) * ROW_U32
-        for p in range(world):
-            if p != rank:
-                peer_ptr_i64 = tl.load(peer_staging_ptrs + p)
-                peer_base = tl.cast(peer_ptr_i64, tl.pointer_type(tl.uint32))
-                tl.store(
-                    peer_base + dst_row_off + offs,
-                    vals,
-                    mask=mask,
-                    cache_modifier=".cg",
-                )
-        i += num_ctas
-
-
-@triton.jit
-def _p2p_flag_sync_dynamic_kernel(
-    total_misses_ptr,
-    peer_flag_ptrs,     # int64[world]: symmetric flag arrays (int32[world])
-    step_seq_ptr,       # int32[1]: monotonic step counter on this GPU
-    p2p_threshold: tl.int32,
-    rank: tl.int32,
-    world: tl.int32,
-):
-    """Single-CTA release/acquire system-scope barrier after P2P shard push.
-
-    Launched right after `_p2p_push_shard_dynamic_kernel` on the same stream,
-    so CUDA stream ordering guarantees all peer P2P stores have retired before
-    `atomic_xchg(..., sem="release", scope="sys")` publishes `seq`.
-    """
-    total = tl.load(total_misses_ptr)
-    if world <= 1 or total < p2p_threshold:
-        return
-    seq = tl.load(step_seq_ptr) + 1
-    tl.store(step_seq_ptr, seq)
-    for p in range(world):
-        if p != rank:
-            pf_i64 = tl.load(peer_flag_ptrs + p)
-            pf = tl.cast(pf_i64, tl.pointer_type(tl.int32))
-            tl.atomic_xchg(pf + rank, seq, sem="release", scope="sys")
-    my_f_i64 = tl.load(peer_flag_ptrs + rank)
-    my_f = tl.cast(my_f_i64, tl.pointer_type(tl.int32))
-    for p in range(world):
-        if p != rank:
-            got = tl.atomic_add(my_f + p, 0, sem="acquire", scope="sys")
-            while got < seq:
-                got = tl.atomic_add(my_f + p, 0, sem="acquire", scope="sys")
-
-
-@triton.jit
-def _p2p_scatter_received_dynamic_kernel(
-    my_staging_ptr,
-    flat_d_ptr,
-    total_misses_ptr,
-    step_seq_ptr,
-    hot_ptr,
-    hot_block_size: tl.int32,
-    hot_block_stride_u32: tl.int64,
-    p2p_threshold: tl.int32,
-    max_rows_per_gen: tl.int32,
-    rank: tl.int32,
-    world: tl.int32,
-    ROW_U32: tl.constexpr,
-    BLOCK_U32: tl.constexpr,
-    NUM_GENS: tl.constexpr,
-):
-    """Phase B of adaptive P2P gather: scatters the (world-1)/world rows
-    received from peers in `my_staging_ptr` into local `hot_ptr` (local HBM)."""
-    total = tl.load(total_misses_ptr)
-    if world <= 1 or total < p2p_threshold:
-        return
-    seq = tl.load(step_seq_ptr)
-    gen = (seq % NUM_GENS).to(tl.int64)
-    gen_offset_u32 = gen * max_rows_per_gen.to(tl.int64) * ROW_U32
-
-    chunk = (total + world - 1) // world
-    lo = rank * chunk
-    hi = tl.minimum(total, lo + chunk)
-
-    pid = tl.program_id(0)
-    num_ctas = tl.num_programs(0)
-    offs = tl.arange(0, BLOCK_U32)
-    mask = offs < ROW_U32
-
-    i = pid
-    while i < total:
-        if i < lo or i >= hi:
-            d_slot = tl.load(flat_d_ptr + i)
-            if d_slot >= 0:
-                blk = (d_slot // hot_block_size).to(tl.int64)
-                rem = (d_slot % hot_block_size).to(tl.int64)
-                vals = tl.load(
-                    my_staging_ptr + gen_offset_u32 + i.to(tl.int64) * ROW_U32 + offs,
-                    mask=mask,
-                    other=0,
-                )
-                tl.store(
-                    hot_ptr + blk * hot_block_stride_u32 + rem * ROW_U32 + offs,
-                    vals,
-                    mask=mask,
-                )
-        i += num_ctas
 
 
 @triton.jit
@@ -860,49 +468,6 @@ class SharedHostKVPool:
                 pass
 
 
-class BitExactSymmP2PChannel:
-    """Bit-exact symmetric P2P channel for GPU-dynamic 1/4 H2D + AllGather.
-
-    Uses `torch.distributed._symmetric_memory` with 3-generation ring staging
-    and explicit monotonic release/acquire flags (no in-band sentinel).
-    """
-
-    def __init__(
-        self,
-        group: dist.ProcessGroup,
-        max_rows_per_gen: int,
-        device: torch.device,
-    ) -> None:
-        self.world = dist.get_world_size(group)
-        self.rank = dist.get_rank(group)
-        self.max_rows_per_gen = max_rows_per_gen
-        self.device = device
-        row_u32 = NVFP4_RECORD_BYTES // 4
-        staging_u32 = P2P_RING_GENERATIONS * max_rows_per_gen * row_u32
-        self.staging = symm_mem.empty(staging_u32, dtype=torch.uint32, device=device)
-        self.staging_hdl = symm_mem.rendezvous(self.staging, group)
-        self.peer_staging_ptrs = torch.tensor(
-            self.staging_hdl.buffer_ptrs, dtype=torch.int64, device=device
-        )
-
-        self.flags = symm_mem.empty(self.world, dtype=torch.int32, device=device)
-        self.flags.zero_()
-        self.flags_hdl = symm_mem.rendezvous(self.flags, group)
-        self.peer_flag_ptrs = torch.tensor(
-            self.flags_hdl.buffer_ptrs, dtype=torch.int64, device=device
-        )
-
-        self.local_arrival = torch.zeros(1, dtype=torch.int32, device=device)
-        self.step_seq = torch.zeros(1, dtype=torch.int32, device=device)
-        self.cta_counter = torch.zeros(1, dtype=torch.int32, device=device)
-
-    def reset_capture_state(self) -> None:
-        self.flags.zero_()
-        self.local_arrival.zero_()
-        self.step_seq.zero_()
-        self.cta_counter.zero_()
-
-
 class SourceLayerOffloadState:
     """Per-source-layer GPU slab (Resident Tail + Hot-Buffer) & LRU state."""
 
@@ -1049,11 +614,6 @@ class SourceLayerOffloadState:
         self.stats = torch.zeros((2,), dtype=torch.uint64, device=device)
         self.num_valid_rows_buf = torch.zeros((1,), dtype=torch.int32, device=device)
 
-        max_flat = max_decode_tokens * topk
-        self.flat_h = torch.empty((max_flat,), dtype=torch.int32, device=device)
-        self.flat_d = torch.empty((max_flat,), dtype=torch.int32, device=device)
-        self.total_misses = torch.zeros((1,), dtype=torch.int32, device=device)
-
     def reset_request(self, state_idx: int) -> None:
         if 0 <= state_idx < self.max_num_reqs:
             self.dgi[state_idx].fill_(-1)
@@ -1107,7 +667,6 @@ class DSV41HostKVOffloadManager:
         tp_cpu_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
-        p2p_threshold: int | None = None,
     ) -> None:
         self.device = device
         self.tp_group = tp_group
@@ -1117,11 +676,6 @@ class DSV41HostKVOffloadManager:
         self.max_num_reqs = max_num_reqs
         self.max_decode_query_len = max_decode_query_len
         self.topk = topk
-        self.p2p_threshold = (
-            p2p_threshold
-            if p2p_threshold is not None
-            else _env_int("VLLM_DSV41_H2D_P2P_THRESHOLD", 768)
-        )
 
         # 1) 1x Shared Pinned Host RAM pool across TP ranks
         self.host_pool = SharedHostKVPool(
@@ -1209,31 +763,7 @@ class DSV41HostKVOffloadManager:
             self._free_hi_slots = []
             self._prev_hi_slots = ()
 
-        # 3) Shared bit-exact P2P channel (opt-in via VLLM_DSV41_DECODE_P2P=1;
-        # default 0 uses compiled 16B uint4 `hisparse_gather_compact` directly
-        # on compute stream for minimal warm/steady decode latency AND saves
-        # ~27 MiB VRAM on 80G GPUs).
-        self.p2p_channel: BitExactSymmP2PChannel | None = None
-        if (
-            os.environ.get("VLLM_DSV41_DECODE_P2P", "0") == "1"
-            and tp_size > 1
-            and tp_group is not None
-        ):
-            max_p2p_rows = min(max_decode_tokens * topk, 32768)
-            try:
-                self.p2p_channel = BitExactSymmP2PChannel(
-                    group=tp_group,
-                    max_rows_per_gen=max_p2p_rows,
-                    device=device,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Symmetric P2P init failed (%s); falling back to direct UVA.",
-                    exc,
-                )
-                self.p2p_channel = None
-
-        # 4) Dedicated streams & events (FULL CUDA Graph fork/join safe)
+        # 3) Dedicated streams & events (FULL CUDA Graph fork/join safe)
         self.copy_stream = torch.cuda.Stream(device=device)
         self.dma_stream = torch.cuda.Stream(device=device)
         self._topk_ready_event = torch.cuda.Event()
@@ -1260,8 +790,6 @@ class DSV41HostKVOffloadManager:
     def reset_capture_state(self) -> None:
         for st in self.layers.values():
             st.reset_all_hot_state()
-        if self.p2p_channel is not None:
-            self.p2p_channel.reset_capture_state()
         if self.two_tier and self.hi_state_indices is not None:
             self.hi_state_indices.copy_(
                 torch.arange(
@@ -1702,109 +1230,10 @@ class DSV41HostKVOffloadManager:
             nvalid_t,
         )
 
-        # 2. Adaptive H2D gather:
-        #    - When P2P disabled, TP=1, or max possible misses (T * topk) < p2p_threshold
-        #      (e.g. c=1 K=0): compiled 16B uint4 `hisparse_gather_compact` directly
-        #      (0.0 us overhead).
-        #    - When P2P enabled & T * topk >= p2p_threshold: fused 2-launch C++ 16B
-        #      uint4 `hisparse_gather_adaptive_p2p_u4` (direct uint4 UVA below
-        #      p2p_threshold, 1/world UVA + 1-hop uint4 P2P above; 1.23x-2.67x
-        #      faster than UVA on 4x PIX PCIe 4.0 x16).
-        if (
-            self.p2p_channel is None
-            or self.tp_size <= 1
-            or T * topk < self.p2p_threshold
-        ):
-            torch.ops._C_cache_ops.hisparse_gather_compact(
-                st.host_cache, st.gpu_slab, swap_h, swap_d, swap_c
-            )
-        else:
-            ch = self.p2p_channel
-            p2p_u4_fn = _get_p2p_u4_fn()
-            if p2p_u4_fn is not None and T <= 512 and self.tp_size <= 8:
-                stream_int = torch.cuda.current_stream(self.device).cuda_stream
-                p2p_u4_fn(
-                    st.host_cache.data_ptr(),
-                    st.gpu_slab,
-                    swap_h,
-                    swap_d,
-                    swap_c,
-                    st.total_misses,
-                    ch.cta_counter,
-                    ch.staging,
-                    ch.peer_staging_ptrs,
-                    ch.peer_flag_ptrs,
-                    ch.step_seq,
-                    blk_sz,
-                    self.p2p_threshold,
-                    ch.max_rows_per_gen,
-                    self.tp_rank,
-                    self.tp_size,
-                    stream_int,
-                )
-            else:
-                _compact_swap_plan_kernel[(1,)](
-                    swap_h,
-                    swap_d,
-                    swap_c,
-                    st.flat_h,
-                    st.flat_d,
-                    st.total_misses,
-                    T,
-                    topk,
-                    st.flat_h.numel(),
-                    BLOCK_T=256,
-                    num_warps=4,
-                )
-                row_u32 = NVFP4_RECORD_BYTES // 4
-                hot_stride_u32 = st.gpu_slab.stride(0) // 4
-                hot_u32 = st.gpu_slab.view(torch.uint32)
-                num_ctas = min(64, max(8, T * 2))
-                _p2p_push_shard_dynamic_kernel[(num_ctas,)](
-                    st.host_cache.data_ptr(),
-                    st.flat_h,
-                    st.flat_d,
-                    st.total_misses,
-                    hot_u32,
-                    ch.peer_staging_ptrs,
-                    ch.step_seq,
-                    blk_sz,
-                    hot_stride_u32,
-                    self.p2p_threshold,
-                    ch.max_rows_per_gen,
-                    self.tp_rank,
-                    self.tp_size,
-                    ROW_U32=row_u32,
-                    BLOCK_U32=128,
-                    NUM_GENS=P2P_RING_GENERATIONS,
-                    num_warps=4,
-                )
-                _p2p_flag_sync_dynamic_kernel[(1,)](
-                    st.total_misses,
-                    ch.peer_flag_ptrs,
-                    ch.step_seq,
-                    self.p2p_threshold,
-                    self.tp_rank,
-                    self.tp_size,
-                    num_warps=1,
-                )
-                _p2p_scatter_received_dynamic_kernel[(num_ctas,)](
-                    ch.staging,
-                    st.flat_d,
-                    st.total_misses,
-                    ch.step_seq,
-                    hot_u32,
-                    blk_sz,
-                    hot_stride_u32,
-                    self.p2p_threshold,
-                    ch.max_rows_per_gen,
-                    self.tp_rank,
-                    self.tp_size,
-                    ROW_U32=row_u32,
-                    BLOCK_U32=128,
-                    NUM_GENS=P2P_RING_GENERATIONS,
-                    num_warps=4,
-                )
+        # 2. Direct 16B uint4 UVA gather (`hisparse_gather_compact`) into hot slab
+        torch.ops._C_cache_ops.hisparse_gather_compact(
+            st.host_cache, st.gpu_slab, swap_h, swap_d, swap_c
+        )
 
         return st.gpu_slab, hot_indices, valid_counts
 
@@ -1881,7 +1310,7 @@ class DSV41HostKVOffloadManager:
             distributed
             and self.tp_size > 1
             and self.tp_group is not None
-            and num_unique >= self.p2p_threshold
+            and num_unique >= PREFILL_ALLGATHER_MIN_ROWS
         ):
             shard = (num_unique + self.tp_size - 1) // self.tp_size
             padded = shard * self.tp_size
@@ -1960,8 +1389,8 @@ def _resolve_hot_slots_for_reqs(compress_ratio: int, max_reqs: int) -> int:
 
 def estimate_host_kv_offload_gpu_bytes(vllm_config: Any) -> int:
     """Exact GPU HBM reserve for Host KV Offload static buffers (Hot-Buffer,
-    Resident Active Tail, residency/LRU tables, optional P2P staging, and
-    prefill sparse staging headroom).
+    Resident Active Tail, residency/LRU tables, and prefill sparse staging
+    headroom).
 
     Deducted automatically in `GPUWorker.determine_available_memory` so
     neither `--kv-cache-memory` nor `--gpu-memory-utilization` can over-commit
@@ -1997,9 +1426,6 @@ def estimate_host_kv_offload_gpu_bytes(vllm_config: Any) -> int:
             + 2 * 1024 * 1024
         )
         total += hot_bytes + tail_bytes + meta_bytes
-
-    if os.environ.get("VLLM_DSV41_DECODE_P2P", "0") == "1":
-        total += P2P_RING_GENERATIONS * 32768 * NVFP4_RECORD_BYTES
 
     # Reserve 48 MiB for peak sparse prefill staging buffer
     total += 48 * 1024 * 1024

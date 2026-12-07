@@ -216,10 +216,6 @@ PROFILES["tp4_decode"] = {
     "VLLM_DSV41_PREFILL_MXFP8_CUBLAS": "0",
     "VLLM_DSV41_PREFILL_2MB_MOE": "0",
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
-    # Keep opt-in (0 by default): per-rank dgi/lru/topk 1-ULP divergence over
-    # long uptime can split ranks across p2p_threshold and deadlock recv wait.
-    "VLLM_DSV41_DECODE_P2P": "0",
-    "VLLM_DSV41_H2D_P2P_THRESHOLD": "768",
 }
 
 # General TP-safe SM80 optimisations for non-TEP4 TP>1 splits (e.g. TP2/TP8).
