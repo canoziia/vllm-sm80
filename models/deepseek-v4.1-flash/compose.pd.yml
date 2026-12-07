@@ -133,7 +133,7 @@ services:
       - --max-num-seqs=${DSV41_DECODE_MAX_NUM_SEQS:-64}
       - --max-num-batched-tokens=${DSV41_DECODE_MAX_BATCHED_TOKENS:-1024}
       - --kv-cache-dtype=auto
-      - --kv-cache-memory=${DSV41_DECODE_KV_CACHE_MEMORY:-3600000000}
+      - --kv-cache-memory=${DSV41_DECODE_KV_CACHE_MEMORY:-3800000000}
       - --prefix-cache-retention-interval=${LMCACHE_CHUNK_SIZE:-1024}
       - '--kv-events-config={"enable_kv_cache_events":${DSV41_DECODE_ENABLE_KV_EVENTS:-false},"publisher":"zmq","endpoint":"tcp://*:${DSV41_DECODE_KV_EVENTS_PORT:-5557}","replay_endpoint":"tcp://*:${DSV41_DECODE_KV_EVENTS_REPLAY_PORT:-5567}"}'
       - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_port":14579,"kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":${LMCACHE_PORT:-5556},"lmcache.mp.mp_transfer_mode":"${LMCACHE_TRANSFER_MODE:-engine_driven}"}}'
@@ -225,7 +225,7 @@ services:
       - --long-prefill-token-threshold=${DSV41_PREFILL_LONG_TOKEN_THRESHOLD:-4096}
       - --long-prefill-token-threshold-adaptive
       - --kv-cache-dtype=auto
-      - --kv-cache-memory=${DSV41_PREFILL_KV_CACHE_MEMORY:-3500000000}
+      - --kv-cache-memory=${DSV41_PREFILL_KV_CACHE_MEMORY:-4500000000}
       - --prefix-cache-retention-interval=${LMCACHE_CHUNK_SIZE:-1024}
       - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_port":14580,"kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":${LMCACHE_PORT:-5556},"lmcache.mp.mp_transfer_mode":"${LMCACHE_TRANSFER_MODE:-engine_driven}"}}'
       - '--compilation-config={"cudagraph_mode":"NONE"}'
