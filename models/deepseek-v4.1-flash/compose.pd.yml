@@ -107,16 +107,19 @@ services:
       VLLM_DSV41_DSPARK_REQ_SIZES: "${DSV41_DSPARK_REQ_SIZES:-1,2,4,6,8,10,12,16,20,24,28,32}"
       VLLM_DSV41_SUBWIDTH_GRAPHS: "${DSV41_SUBWIDTH_GRAPHS:-1,2:3-5;4,6,8,10,12:2-5;16:2-4;20:2-3;24,28:2;32:1-2;48,64:1}"
       VLLM_DSV41_HOST_KV_OFFLOAD: "${DSV41_HOST_KV_OFFLOAD:-1}"
+      VLLM_DSV41_ENGRAM_STORAGE: "${DSV41_ENGRAM_STORAGE:-}"
+      VLLM_DSV41_ENGRAM_SSD_CACHE_GIB: "${DSV41_DECODE_ENGRAM_SSD_CACHE_GIB:-8}"
       VLLM_DSV41_ENGRAM_SHM_DIR: "/engram-shm"
-      VLLM_DSV41_ENGRAM_SHM_REGISTER: "1"
+      VLLM_DSV41_ENGRAM_SHM_REGISTER: "${DSV41_DECODE_ENGRAM_SHM_REGISTER:-1}"
       PYTHONUNBUFFERED: "1"
       TMPDIR: /root/.cache/tmp
     volumes:
       - ${MODEL_ROOT:-/root/app/models}:/models:ro
       - ${VLLM_CACHE_DECODE:-/root/app/.tmp-tep4/cache}:/root/.cache
       # rw mount required by Linux/NVIDIA driver for MAP_SHARED+PROT_WRITE cudaHostRegister;
-      # Decode never writes to the Engram shard files.
-      - ${ENGRAM_SHM_DIR:-/mnt/engram-shm}:/engram-shm:rw
+      # Decode never writes to the Engram shard files. In SSD direct-I/O mode, set
+      # ENGRAM_SHM_DIR_DECODE to the 4-shard direct-manifest directory.
+      - ${ENGRAM_SHM_DIR_DECODE:-/mnt/engram-shm}:/engram-shm:rw
     command:
       - /models/${DSV41_MODEL_DIR:-DeepSeek-V4.1-Flash-1017}
       - --host=127.0.0.1
@@ -197,6 +200,8 @@ services:
       VLLM_DSV41_PREFILL_ROW_SHARD_ATTN: "${DSV41_PREFILL_ROW_SHARD_ATTN:-1}"
       # TP2 has ni=1152; disable decode-only ni=576 MXFP4 kernel on Prefill engine
       VLLM_DSV4_MXFP4_DECODE: "0"
+      VLLM_DSV41_ENGRAM_STORAGE: "${DSV41_ENGRAM_STORAGE:-}"
+      VLLM_DSV41_ENGRAM_SSD_CACHE_GIB: "${DSV41_PREFILL_ENGRAM_SSD_CACHE_GIB:-8}"
       VLLM_DSV41_ENGRAM_SHM_DIR: "/engram-shm"
       VLLM_DSV41_ENGRAM_SHM_REGISTER: "0"
       VLLM_DSV41_ENGRAM_CPU_THREADS: "12"
@@ -205,7 +210,7 @@ services:
     volumes:
       - ${MODEL_ROOT:-/root/app/models}:/models:ro
       - ${VLLM_CACHE_PREFILL:-/root/app/.tmp-pd-prefill/cache}:/root/.cache
-      - ${ENGRAM_SHM_DIR:-/mnt/engram-shm}:/engram-shm:ro
+      - ${ENGRAM_SHM_DIR_PREFILL:-/mnt/engram-shm}:/engram-shm:ro
     command:
       - /models/${DSV41_MODEL_DIR:-DeepSeek-V4.1-Flash-1017}
       - --host=127.0.0.1
