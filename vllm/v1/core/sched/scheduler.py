@@ -553,6 +553,13 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # DS41-KV-v1: independent receive and engine/store acknowledgements.
+        # Keep only the exceptional two-owner requests, never all historical IDs.
+        self._kv_cancel_wait: dict[str, set[str]] = {}
+        if self.connector is not None and getattr(
+            self.connector, "independent_kv_completions", False
+        ):
+            logger.info("DS41-KV-v1: scheduler completion barrier enabled")
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -3518,6 +3525,11 @@ class Scheduler(SchedulerInterface):
                     self.deferred_loads.pop(request.request_id, None) is None
                     and request.request_id not in self.finished_recving_kv_req_ids
                 )
+                # A load that left the deferred queue can still be waiting for
+                # LMCache's next build_connector_meta. No worker has it yet.
+                undispatched = getattr(self.connector, "kv_load_undispatched", None)
+                if delay_free_blocks and undispatched is not None:
+                    delay_free_blocks = not undispatched(request.request_id)
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
@@ -3539,6 +3551,14 @@ class Scheduler(SchedulerInterface):
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        if (
+            delay_free_blocks
+            and connector_delay_free_blocks
+            and getattr(self.connector, "independent_kv_completions", False)
+        ):
+            # In eager kv_both the adapter acknowledges engine finish even
+            # with no STORE. A receive may still be writing the same blocks.
+            self._kv_cancel_wait[request.request_id] = {"recv", "send"}
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
@@ -4111,6 +4131,20 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _kv_cancel_ack(self, req_id: str, direction: str) -> bool:
+        pending = self._kv_cancel_wait.get(req_id)
+        if pending is None:
+            return False
+        pending.discard(direction)
+        if direction == "recv":
+            self._aborted_kv_loads.discard(req_id)
+        if not pending:
+            # Use the original release path, including its GPU step fence.
+            del self._kv_cancel_wait[req_id]
+            self._free_blocks(self.requests[req_id])
+            logger.info("DS41-KV-v1: cancelled transfer drained, last=%s", direction)
+        return True
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.
 
@@ -4126,19 +4160,33 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            req = self.requests[req_id]
+            if self._kv_cancel_ack(req_id, "recv"):
+                continue
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.warning("DS41-KV-v1: stale receive completion, no owner")
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
-                assert RequestStatus.is_finished(req.status)
+                if req_id not in self._aborted_kv_loads or not req.is_finished():
+                    logger.warning("DS41-KV-v1: unexpected receive, keeping current owner")
+                    continue
                 self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+                self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            if self._kv_cancel_ack(req_id, "send"):
+                continue
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.warning("DS41-KV-v1: stale send completion, no owner")
+                continue
+            if not req.is_finished() or req_id in self._aborted_kv_loads:
+                logger.warning("DS41-KV-v1: unexpected send, keeping current owner")
+                continue
+            self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,
