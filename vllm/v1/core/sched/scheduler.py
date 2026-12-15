@@ -553,6 +553,11 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # Bounded FIFO set of aborted/failed WAITING_FOR_REMOTE_KVS request IDs
+        # recently freed upon finished_recving. Connectors with kv_role=kv_both
+        # (e.g. LMCacheMPConnector) may still emit a late finished_sending for
+        # these IDs on the same or subsequent step after seeing finished_req_ids.
+        self._freed_aborted_kv_loads: dict[str, None] = {}
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -4134,10 +4139,38 @@ class Scheduler(SchedulerInterface):
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
+                self._freed_aborted_kv_loads[req_id] = None
+                if len(self._freed_aborted_kv_loads) > 1024:
+                    self._freed_aborted_kv_loads.pop(
+                        next(iter(self._freed_aborted_kv_loads))
+                    )
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
+            if req_id in self._aborted_kv_loads:
+                # Request was aborted/failed while WAITING_FOR_REMOTE_KVS and
+                # its async KV load is still in flight; keep blocks allocated
+                # until finished_recving arrives to avoid use-after-free.
+                logger.debug(
+                    "Deferring finished_sending for in-flight aborted KV load %s",
+                    req_id,
+                )
+                continue
+            if req_id not in self.requests:
+                if req_id in self._freed_aborted_kv_loads:
+                    del self._freed_aborted_kv_loads[req_id]
+                    logger.debug(
+                        "Ignoring late finished_sending for already-freed "
+                        "aborted KV load %s",
+                        req_id,
+                    )
+                    continue
+                logger.warning(
+                    "Ignoring finished_sending for unknown/already-freed "
+                    "request %s",
+                    req_id,
+                )
+                continue
             self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
