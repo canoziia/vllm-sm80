@@ -303,6 +303,68 @@ class RegressionTests(unittest.TestCase):
                 )
             )
 
+    def test_aborted_retrieve_does_not_report_finished_sending(self):
+        # 0015: An aborted WAITING_FOR_REMOTE_KVS request must never be
+        # reported in finished_sending while its retrieve is still in flight
+        # (use-after-free) or in the same step as finished_recving (scheduler
+        # AssertionError after finished_recving deletes the request).
+        from lmcache.integration.vllm.vllm_multi_process_adapter import (
+            LMCacheMPWorkerAdapter,
+        )
+
+        class FakeFuture:
+            def __init__(self, ready=False, ok=True):
+                self.ready = ready
+                self.ok = ok
+
+            def query(self):
+                return self.ready
+
+            def result(self, timeout=60):
+                return self.ok
+
+        class _HealthyAdapter(LMCacheMPWorkerAdapter):
+            is_healthy = True
+            model_name = "fixture"
+            world_size = 1
+            worker_id = 0
+
+        adapter = object.__new__(_HealthyAdapter)
+        adapter.dispatcher = None
+        adapter.store_futures = {}
+        adapter.store_events = {}
+        adapter.retrieve_futures = {}
+        adapter.retrieve_events = {}
+        adapter.finished_stores = set()
+        adapter.previously_finished = set()
+        adapter._returned_finished = set()
+        adapter._dropped_retrieves = set()
+        adapter.error_block_ids = set()
+        adapter.failed_retrieve_req_ids = set()
+        adapter.request_telemetry = SimpleNamespace(
+            on_request_store_finished=lambda **kwargs: None
+        )
+
+        # Case A: retrieve still in flight when engine reports request finished
+        fut_a = FakeFuture(ready=False, ok=True)
+        adapter.retrieve_futures["req-in-flight"] = (fut_a, [1, 2])
+        stores, retrieves = adapter.get_finished({"req-in-flight", "req-normal"})
+        self.assertEqual(stores, {"req-normal"})
+        self.assertEqual(retrieves, set())
+
+        # Next step: retrieve finishes (and async scheduling may resend finished_req_id)
+        fut_a.ready = True
+        stores, retrieves = adapter.get_finished({"req-in-flight"})
+        self.assertEqual(stores, set())
+        self.assertEqual(retrieves, {"req-in-flight"})
+
+        # Case B: retrieve finishes in the exact same step engine reports finished
+        fut_b = FakeFuture(ready=True, ok=True)
+        adapter.retrieve_futures["req-same-step"] = (fut_b, [3, 4])
+        stores, retrieves = adapter.get_finished({"req-same-step"})
+        self.assertEqual(stores, set())
+        self.assertEqual(retrieves, {"req-same-step"})
+
 
 if __name__ == "__main__":
     unittest.main()

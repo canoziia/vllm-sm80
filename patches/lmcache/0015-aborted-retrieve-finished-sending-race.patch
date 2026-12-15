@@ -1,0 +1,32 @@
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1950,10 +1950,29 @@
+         self._dropped_retrieves = set()
+         finished_retrieves.update(dropped)
+ 
++        # An aborted WAITING_FOR_REMOTE_KVS request can appear in
++        # finished_req_ids_from_engine while its retrieve is still in flight
++        # (self.retrieve_futures) or completes in the same step
++        # (finished_retrieves). Reporting it in ret_stores (finished_sending)
++        # would either free its KV blocks while the retrieve is still writing
++        # to them (use-after-free) or crash the scheduler after
++        # finished_recving already deleted the request.
++        active_or_just_finished_retrieves = (
++            set(self.retrieve_futures.keys()) | finished_retrieves
++        )
++        if active_or_just_finished_retrieves:
++            suppressed = finished_req_ids_from_engine & active_or_just_finished_retrieves
++            if suppressed:
++                finished_req_ids_from_engine = (
++                    finished_req_ids_from_engine - suppressed
++                )
++                self._returned_finished.update(suppressed)
++
+         # Update the internal states
+         ret_stores = self._process_finished_stores(
+             finished_stores, finished_req_ids_from_engine
+         )
++        ret_stores -= active_or_just_finished_retrieves
+ 
+         # the invocation of `get_finished` means that
+         # these requests' KV caches are already fully stored.
