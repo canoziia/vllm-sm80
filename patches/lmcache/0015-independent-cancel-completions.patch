@@ -1,0 +1,45 @@
+From: yimoxzy <59733561+yimoxzy@users.noreply.github.com>
+Subject: [PATCH] lmcache: preserve independent completion votes on cancelled loads
+
+Requires a scheduler that tracks both completion directions.
+
+--- a/lmcache/integration/vllm/lmcache_mp_connector.py
++++ b/lmcache/integration/vllm/lmcache_mp_connector.py
+@@ -1496,6 +1496,18 @@
+                 self._pending_store.remove_request_gpu_block_ids(req_id)
+                 self.scheduler_adapter.end_session(req_id)
+ 
++    # The eager MP adapter emits an engine-finish acknowledgement even if
++    # a cancelled load is still pending and no store was submitted.
++    independent_kv_completions = True
++
++    def kv_load_undispatched(self, request_id: str) -> bool:
++        """The tracker is consumed on cancellation before worker dispatch."""
++        tracker = self.request_trackers.get(request_id)
++        return (
++            tracker is not None
++            and tracker.state == LMCacheMPRequestState.WAITING_FOR_LOAD
++        )
++
+     def request_finished(
+         self,
+         request: "Request",
+--- a/lmcache/integration/vllm/vllm_multi_process_adapter.py
++++ b/lmcache/integration/vllm/vllm_multi_process_adapter.py
+@@ -1891,12 +1891,10 @@
+             ret_stores = self._process_finished_stores(
+                 finished_stores, finished_req_ids_from_engine
+             )
+-            # A request may have a pending retrieve AND appear in
+-            # finished_req_ids_from_engine (it ran without loading KV after
+-            # the server died).  The scheduler processes finished_recving
+-            # first and deletes the request, so we must not also report it
+-            # in finished_sending.
+-            ret_stores -= finished_retrieves
++            # DS41-KV-v1: keep BOTH acknowledgements on unhealthy drains too.
++            # Each direction is aggregated across TP ranks independently. The
++            # patched scheduler owns release and waits for both on cancellation.
++            # Dropping the send here would strand the other ranks' send votes.
+             return ret_stores, finished_retrieves
+ 
+         finished_stores = set()
